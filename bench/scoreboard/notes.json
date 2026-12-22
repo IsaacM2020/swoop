@@ -1,0 +1,10 @@
+[
+ "The Mac is a pretend one, so no app or website could change between runs. The AI, its speed and its prices are real.",
+ "The exam was written alongside v0.3, and the Recovery tasks are bugs v0.3 set out to fix, so expect it to do well there. The Hard tasks were written after its behaviour was frozen: that is the fairer test.",
+ "v0.1 sat the exam once, because it costs about 30 times more to run. The others sat it three times. One run is less certain.",
+ "v0.1 was rebuilt from its original edits. After the first run, two faults in the pretend Mac were fixed (switching tabs with a shortcut, and new notes not appearing) and every version sat the Hard section again.",
+ "Costs include an estimate for guesses dropped halfway, because the server never reports their price. v0.1 drops about half of its calls, so its cost is the least exact.",
+ "Waits are counted from when your sentence is closed, which is about half a second after you stop talking. A wait of zero means it had already started.",
+ "The versions ran at the same time, so they shared the same internet and the same busy moments.",
+ "The video test was done on a real MacBook: a spoken clip on its own speakers. The old way of listening took 6 words as yours and was still going. The new one took none."
+]

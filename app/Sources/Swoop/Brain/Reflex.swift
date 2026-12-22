@@ -13,7 +13,9 @@ enum Reflex {
         "zoom in": "cmd+=", "zoom out": "cmd+-", "full screen": "ctrl+cmd+f", "press enter": "return", "press escape": "escape",
         "minimise this": "cmd+m", "minimize this": "cmd+m", "hide this": "cmd+h", "find": "cmd+f",
         "take a screenshot": "cmd+shift+3", "screenshot": "cmd+shift+3", "screenshot this": "cmd+shift+3", "take a screenshot of this": "cmd+shift+3", "screenshot this page": "cmd+shift+3",
-        "delete this tab": "cmd+w", "open up a new tab": "cmd+t", "refresh this page": "cmd+r", "reload this page": "cmd+r"]
+        "delete this tab": "cmd+w", "close this": "cmd+w", "close it": "cmd+w", "close this one": "cmd+w",
+        // what the ears make of "new tab" and "close this tab"
+        "new town": "cmd+t", "close this time": "cmd+w", "close the time": "cmd+w", "up close this tab": "cmd+w", "open up a new tab": "cmd+t", "refresh this page": "cmd+r", "reload this page": "cmd+r"]
     private static let media: [String: String] = [
         "pause": "playpause", "pause the music": "pause", "pause music": "pause", "play music": "play", "play the music": "play", "resume": "play",
         "next song": "next track", "next track": "next track", "skip": "next track", "skip this song": "next track", "previous song": "previous track"]
@@ -21,13 +23,17 @@ enum Reflex {
     /// A finished sentence. nil means the brain has to read it.
     static func match(_ text: String, apps: [String: String]) -> Move? {
         var w = Words.norm(text)
-        while let f = w.first, ["please", "can", "could", "you", "okay", "ok", "now", "just", "hey"].contains(f) { w.removeFirst() }
+        while let f = w.first, ["please", "can", "could", "you", "okay", "ok", "now", "just", "hey", "perfect", "great", "nice", "alright"].contains(f) { w.removeFirst() }
         while let l = w.last, ["please", "now", "thanks"].contains(l) { w.removeLast() }
         let s = w.joined(separator: " ")
         // "open x.com": a web address said out loud
         if w.count >= 2, w.count <= 6, ["open", "go"].contains(w[0]), let r = text.range(of: #"(?i)\b([a-z0-9-]+\.)+(com|org|net|io|ai|edu|gov|dev|app|co|sg|in|uk|me|tv)\b"#, options: .regularExpression),
            Words.norm(String(text[..<r.lowerBound])).allSatisfy(["please", "can", "could", "you", "okay", "ok", "now", "just", "hey", "open", "go", "to", "up"].contains),
            Words.norm(String(text[r.upperBound...])).allSatisfy(["please", "now", "thanks"].contains) { return .run(.url("https://" + text[r].lowercased())) }
+        // the address alone: "docs.python.org"
+        if let r = text.range(of: #"(?i)^\s*([a-z0-9-]+\.)+(com|org|net|io|ai|edu|gov|dev|app|co|sg|in|uk|me|tv)[.\s]*$"#, options: .regularExpression) {
+            return .run(.url("https://" + text[r].lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ". \n"))))
+        }
         // "command shift T": the keys, said out loud
         if w.count >= 2, w.count <= 4, ["command", "control", "option"].contains(w[0]) {
             let k = w.map { ["command": "cmd", "control": "ctrl", "option": "alt"][$0] ?? $0 }.joined(separator: "+")

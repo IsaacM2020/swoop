@@ -38,6 +38,17 @@ enum Words {
 
     /// He asked for the same thing more than once.
     static func repeats(_ s: String) -> Bool { norm(s).contains { ["again", "twice", "times", "more", "keep", "every", "each", "all", "both", "until", "till", "few", "several"].contains($0) || (Int($0) ?? 0) > 1 || ["two", "three", "four", "five"].contains($0) } }
+    /// More than one tab or window was meant.
+    static func many(_ s: String) -> Bool { repeats(s) || !Set(norm(s)).isDisjoint(with: ["tabs", "windows", "them", "these", "those", "everything"]) }
+    static func scrolls(_ s: String) -> Bool { !Set(norm(s)).isDisjoint(with: ["scroll", "down", "up", "top", "bottom", "page", "left", "right", "lower", "further"]) }
+    private static let hanging: Set<String> = ["the", "a", "an", "my", "your", "his", "her", "our", "to", "of", "for", "with", "from", "by", "about", "regarding", "saying", "called", "named", "which", "is", "are", "was", "or", "but", "if", "can", "could", "open", "find", "search", "close"]
+    /// "Open the" can only be answered with "wait", so nobody is asked. "And" is different: it closes the part before it.
+    static func hangs(_ s: String) -> Bool { norm(s).last.map(hanging.contains) ?? true }
+    /// Seconds between two guesses. The first come fast; a long sentence is far from its end, and words being dictated change nothing until they stop.
+    static func gap(_ s: String, guesses: Int) -> Double {
+        let w = norm(s), dictating = w.count > 4 && !Set(w.dropLast(2)).isDisjoint(with: ["saying", "says", "write", "type", "tell"])
+        return min(dictating ? 0.7 : 0.55, 0.22 + 0.06 * Double(guesses) + (dictating ? 0.25 : 0))
+    }
     /// Scrolling to find something goes on; "scroll down" is one scroll.
     static func hunting(_ s: String) -> Bool { !Set(norm(s)).isDisjoint(with: ["until", "till", "find", "look", "looking", "where", "and", "then", "read", "see"]) }
     /// Actions that make no sense twice in a row. "Next" and "Continue" do, on the page after.

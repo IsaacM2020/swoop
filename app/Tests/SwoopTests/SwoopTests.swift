@@ -169,4 +169,84 @@ final class FakeBrain: Brain, @unchecked Sendable {
         let n = FakeHands.make((0..<200).map { ("AXButton", "b\($0)") } + [("AXTextArea", "Message")]).map(\.node), s = Screen.build(.init(bundleId: "x", pid: 1, name: "x"), n)
         XCTAssertEqual(s.elements.count, Screen.shown); XCTAssertEqual(s.elements.last?.name, "Message"); XCTAssertEqual(s[Screen.shown]?.name, "Message"); XCTAssertEqual(s.more, 71)
     }
+
+    // The second session on 22 Dec
+    func testOneCloseClosesOneThing() async {
+        let (h, _, _) = await go(["This one too."]) { _ in ["keys cmd+w", "keys cmd+w", "done"] }; XCTAssertEqual(h.did.count, 1)
+        let (h2, _, _) = await go(["close these two tabs"]) { _ in ["keys cmd+w", "keys cmd+w", "done"] }; XCTAssertEqual(h2.did.count, 2)
+    }
+    func testClosingAWholeWindowAsks() {
+        let app = HandsAppInfo(bundleId: "s", pid: 1, name: "Safari")
+        for k in ["cmd+shift+w", "shift+command+w", "option+cmd+w"] { if case .ask = Gate.check(.keys(k), on: nil, app: app) {} else { XCTFail(k) } }
+        XCTAssertEqual(Gate.check(.keys("cmd+w"), on: nil, app: app), .ok)
+    }
+    func testCloseTabsCannotCarryAScript() {
+        XCTAssertEqual(Command.parse("closetabs youtube"), .closeTabs("youtube")); XCTAssertNil(Command.parse("closetabs \""))
+        XCTAssertEqual(Command.parse("closetabs a\") then do shell script (\"x"), .closeTabs("a then do shell script x"))
+    }
+    func testAMovedControlIsFoundAgain() async {
+        let h = FakeHands("Safari", "s", [("AXLink", "Post"), ("AXTextArea", "Post your reply")]), b = FakeBrain { _ in ["type 2 hello", "done"] }, s = Session(brain: b, hands: h)
+        h.goneOnce = true
+        s.hear("reply hello to this", final: true); try? await Task.sleep(for: .seconds(0.8))
+        XCTAssertEqual(h.did.map(\.0), [.type(3, "hello", enter: false)]); XCTAssertEqual(b.asks.count, 1)
+    }
+    func testPostingAReplyAsks() {
+        var s = Screen(app: .init(bundleId: "s", pid: 1, name: "Safari"), elements: FakeHands.make([("AXButton", "Reply"), ("AXTextArea", "Post your reply")]))
+        XCTAssertFalse(Gate.posts(s[1], s)); s.elements[1].node.value = "hello"; XCTAssertTrue(Gate.posts(s[1], s))
+    }
+    func testLookingForeverStops() async {
+        var why = ""
+        let h = FakeHands("Safari", "s", [("AXButton", "Go")]), b = FakeBrain { _ in ["look"] }, s = Session(brain: b, hands: h); s.onEvent = { if case .problem(let p) = $0 { why = p } }
+        s.hear("bring all the tasks which he blows back", final: true); try? await Task.sleep(for: .seconds(2.5))
+        XCTAssertTrue(why.contains("another way")); XCTAssertEqual(b.asks.count, 3)
+    }
+    func testNoGuessForAHangingSentence() async {
+        let b = FakeBrain { _ in ["wait"] }, s = Session(brain: b, hands: FakeHands("Safari", "s", []))
+        s.hear("close the", final: false); try? await Task.sleep(for: .seconds(0.4)); XCTAssertEqual(b.asks.count, 0)
+        s.hear("close the window on the left", final: false); try? await Task.sleep(for: .seconds(0.4)); XCTAssertEqual(b.asks.count, 1)
+        XCTAssertLessThan(Words.gap("press export", guesses: 0), 0.25); XCTAssertLessThanOrEqual(Words.gap("reply to this saying they just make it", guesses: 30), 0.7)
+    }
+    func testMisheardTabsAndPlainAddresses() {
+        XCTAssertEqual(Reflex.match("New Town", apps: [:]), .run(.keys("cmd+t"))); XCTAssertEqual(Reflex.match("Perfect, close this tab.", apps: [:]), .run(.keys("cmd+w")))
+        XCTAssertEqual(Reflex.match("docs.python.org", apps: [:]), .run(.url("https://docs.python.org"))); XCTAssertNil(Reflex.match("find a hotel in new town", apps: [:]))
+    }
+    func testOnlyTheFirstServerToSpeakIsHeard() {
+        let r = Race(); XCTAssertTrue(r.ask()); XCTAssertTrue(r.mine(2)); XCTAssertFalse(r.mine(1)); XCTAssertTrue(r.won(2)); XCTAssertFalse(Race().won(1))
+        let q = Race(); _ = q.mine(1); XCTAssertFalse(q.ask())
+    }
+}
+
+@MainActor final class BarTests: XCTestCase {
+    let v = CGRect(x: 0, y: 60, width: 1440, height: 810)
+    func testItStaysOnScreen() {
+        let far = Spot.fit(left: -900, top: 5000, in: v), low = Spot.fit(left: 9000, top: -50, in: v), mid = Spot.fit(left: 500, top: 700, in: v)
+        XCTAssertEqual(far.left, 8); XCTAssertEqual(far.top, v.maxY - 8); XCTAssertEqual(far.side, .leading); XCTAssertFalse(far.low)
+        XCTAssertEqual(low.left + BarView.wide, v.maxX - 8); XCTAssertEqual(low.top - BarView.row, v.minY + 8); XCTAssertEqual(low.side, .trailing); XCTAssertTrue(low.low)
+        XCTAssertEqual(mid.left, 500); XCTAssertEqual(mid.side, .center)
+        // the bar itself doesn't jump when it switches between growing down and growing up
+        XCTAssertEqual(low.origin.y + BarPanel.edge + BarView.row, low.top); XCTAssertEqual(mid.origin.y + BarPanel.size.height - BarPanel.edge, mid.top)
+    }
+    /// Real mouse events through the real window (never shown), started on top of the text field.
+    func testDraggingMovesItAndIsRemembered() throws {
+        _ = NSApplication.shared
+        let d = UserDefaults(suiteName: "swoop-test-\(UUID())")!, m = BarModel(), p = BarPanel.make(m); p.store = d; p.home()
+        let start = p.frame.origin, base = NSPoint(x: 300, y: 300)
+        func ev(_ t: NSEvent.EventType) -> NSEvent { NSEvent.mouseEvent(with: t, location: NSPoint(x: 250, y: 300), modifierFlags: [], timestamp: 0, windowNumber: p.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)! }
+        var spots = [base, NSPoint(x: 200, y: 200), NSPoint(x: 200, y: 200)]
+        p.mouse = { spots.count > 1 ? spots.removeFirst() : spots[0] }
+        NSApp.postEvent(ev(.leftMouseDragged), atStart: false); NSApp.postEvent(ev(.leftMouseUp), atStart: false)
+        p.sendEvent(ev(.leftMouseDown))
+        XCTAssertEqual(p.frame.origin.x, start.x - 100, accuracy: 0.5); XCTAssertEqual(p.frame.origin.y, start.y - 100, accuracy: 0.5)
+        let there = p.frame.origin; p.setFrameOrigin(.zero); p.restore(); XCTAssertEqual(p.frame.origin, there)
+        p.home(); XCTAssertEqual(p.frame.origin, start)
+    }
+    func testAVideoUnderHisVoiceDoesNotOpenAPhrase() {
+        var e = Endpointer(); e.overEcho = true
+        func tone(_ a: Float, _ s: Double) -> [Float] { (0..<Int(s * 16000)).map { a * sin(Float($0) * 0.3) } }
+        _ = e.feed(tone(0.004, 0.3))
+        XCTAssertTrue(e.feed(tone(0.02, 0.1) + tone(0.004, 0.5) + tone(0.021, 0.1) + tone(0.019, 2)).filter { if case .started = $0 { true } else { false } }.count <= 1)
+        e.reset(); _ = e.feed(tone(0.02, 1.2)); e.reset()
+        XCTAssertTrue(e.feed(tone(0.02, 2)).isEmpty, "the same loudness as the video is the video")
+        XCTAssertFalse(e.feed(tone(0.06, 0.4)).isEmpty, "clearly louder is him")
+    }
 }

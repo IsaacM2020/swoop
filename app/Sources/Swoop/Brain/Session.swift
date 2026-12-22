@@ -1,6 +1,6 @@
 import Foundation
 
-struct Did: Equatable { var text: String; var ok = true; var image: Data? = nil }
+struct Did: Equatable { var text: String; var ok = true; var image: Data? = nil; static let gone = Did(text: "that control is gone", ok: false) }
 
 /// What the session needs from a Mac. The real one is MacHands; tests use a fake.
 @MainActor protocol Hands: AnyObject {
@@ -43,7 +43,7 @@ struct Did: Equatable { var text: String; var ok = true; var image: Data? = nil 
     private var ready: Job?, older: [Job] = [], main: Task<Void, Never>?
     private var guess = ""                    // the first command of the guess before this one
     private var loose: (said: String, at: Date)?   // he paused in the middle: the next words may belong to these
-    private var before = ""
+    private var before = "", guesses = 0      // how many plans this sentence has cost so far
     private var screen: Screen?, nextId = 0, epoch = 0, lastLaunch = Date.distantPast, trailing: Task<Void, Never>?
     private var question: CheckedContinuation<Bool, Never>?
     private(set) var ended = Date()           // when the last sentence ended: speed is measured from here
@@ -82,9 +82,11 @@ struct Did: Equatable { var text: String; var ok = true; var image: Data? = nil 
         }
         guard Words.norm(words).count >= 2, !Words.empty(words) else { return }
         trailing?.cancel()
-        let wait = 0.22 - Date().timeIntervalSince(lastLaunch)
+        if Words.hangs(words) { return }
+        let wait = Words.gap(words, guesses: guesses) - Date().timeIntervalSince(lastLaunch)
         if wait <= 0 { speculate(); return }
-        trailing = Task { try? await Task.sleep(for: .seconds(wait)); if !Task.isCancelled, self.talking, !self.busy { self.speculate() } }
+        // no new word for a third of a second: he may have finished, so ask now
+        trailing = Task { try? await Task.sleep(for: .seconds(min(wait, 0.36))); if !Task.isCancelled, self.talking, !self.busy { self.speculate() } }
     }
 
     private func speculate() {
@@ -99,6 +101,7 @@ struct Did: Equatable { var text: String; var ok = true; var image: Data? = nil 
             if Reflex.match(said, apps: hands.apps) == nil {
                 // the guess before this one is left to finish: it is paid for already, and it may show what is certain
                 if let r = ready, !r.over { older.append(r) }
+                guesses += 1
                 ready = launch(said, s, released: false)
             }
         }
@@ -106,7 +109,7 @@ struct Did: Equatable { var text: String; var ok = true; var image: Data? = nil 
 
     private func finish(_ sentence: String) {
         trailing?.cancel()
-        ended = Date(); firstAction = nil
+        ended = Date(); firstAction = nil; guesses = 0
         if base.isEmpty, ran.isEmpty, let m = Reflex.match(sentence, apps: hands.apps) {
             dropAll()
             busy = true; loose = nil
@@ -142,7 +145,7 @@ struct Did: Equatable { var text: String; var ok = true; var image: Data? = nil 
     // MARK: the loop
 
     private func work(_ said: String, first: Job?, _ e: Int) async {
-        var round = 0, dull = 0, strong = false, checked = false, image: Data?, nudge = "", job = first
+        var round = 0, dull = 0, looks = 0, strong = false, checked = false, image: Data?, nudge = "", job = first
         var past = Set<String>(), refused = 0                      // what earlier rounds of this request already did
         let again = Words.repeats(said)
         if let j = first { log?(String(format: "ready plan used, started %.2fs before he stopped", ended.timeIntervalSince(j.born))) }
@@ -173,6 +176,8 @@ struct Did: Equatable { var text: String; var ok = true; var image: Data? = nil 
                     // the same button, key or page again in a later round is a loop, unless he asked for more than one
                     let k = key(c, j.screen)
                     if !again, Words.once(c, name: element(c, j.screen)?.name ?? ""), past.contains(k) { repeated = describe(c, j.screen); break }
+                    // "close this" is one close, however many times the plan says it
+                    if case .keys(let x) = c, Gate.normKeys(x) == "cmd+w", mine.contains(k), !Words.many(said) { log?("one close is enough"); continue }
                     mine.insert(k)
                     acts += 1
                     if case .draw = c { shown += 1 }
@@ -197,7 +202,7 @@ struct Did: Equatable { var text: String; var ok = true; var image: Data? = nil 
                 nudge = "You already did this and it ran: \(repeated). Do not do it again. If a part of the request is still missing, do it another way. If not: done"
                 continue
             }
-            if scrolled > 0, scrolled == acts, !failed, !looked, !Words.hunting(said) { close(said, done); return }
+            if scrolled > 0, scrolled == acts, !failed, !looked, !Words.hunting(said), Words.scrolls(said) { close(said, done); return }
             if replan { round += 1; if round < Self.maxRounds { continue } }
             if end == .done, acts == 0, !checked, !done.isEmpty, done.allSatisfy({ !$0.hasPrefix("said") }), !looked {
                 checked = true; round += 1
@@ -209,10 +214,12 @@ struct Did: Equatable { var text: String; var ok = true; var image: Data? = nil 
             if round >= Self.maxRounds { giveUp("That took too many steps, so I stopped"); return }
             let after = await settle()
             guard e == epoch else { return }
-            if looked { image = await hands.picture(after) }
+            if looked { looks += 1; if looks == 1 { image = await hands.picture(after) } }
+            if looks > 2 { giveUp("I couldn't work that one out. Try saying it another way"); return }
+            if looks == 2, looked { nudge = "You have seen the screenshot. Act now, or ask one question." }
             if after.print == before && !looked || failed {
                 dull += 1
-                nudge = "Nothing on screen changed after that. Try another way."
+                nudge = failed ? "The last command did not work: \(done.last ?? ""). Do that part again from this new list." : "Nothing on screen changed after that. Try another way."
                 if dull >= Self.stuckAfter * 2 { giveUp("I got stuck, so I stopped"); return }
                 if dull >= Self.stuckAfter, !strong { strong = true; image = await hands.picture(after); emit(.doing("Thinking harder")) }
             } else { dull = max(0, dull - 1) }
@@ -240,7 +247,9 @@ struct Did: Equatable { var text: String; var ok = true; var image: Data? = nil 
     @discardableResult private func act(_ c: Command, _ s: Screen, early: Bool) async -> Bool? {
         let e = epoch, what = describe(c, s)
         let secret = { if case .write = c { return s.elements.contains { $0.node.focused && $0.node.secure } }; return false }()
-        switch Gate.check(c, on: element(c, s), app: s.app, secretFocus: secret) {
+        var verdict = Gate.check(c, on: element(c, s), app: s.app, secretFocus: secret)
+        if verdict == .ok, case .press = c, Gate.posts(element(c, s), s) { verdict = .ask("post this reply") }
+        switch verdict {
         case .never(let why): giveUp(why); return nil
         case .ask(let why):
             emit(.confirm("\(why.prefix(1).uppercased() + why.dropFirst())? \(what)"))
@@ -251,12 +260,20 @@ struct Did: Equatable { var text: String; var ok = true; var image: Data? = nil 
         case .ok: break
         }
         emit(.doing(what))
-        let d = await hands.perform(c, on: s)
+        var d = await hands.perform(c, on: s)
         guard e == epoch else { return nil }
+        // the page redrew itself between reading and pressing: find the same control on the new page, once
+        if d == .gone, let was = element(c, s) {
+            let now = await refresh(maxAge: 0), same = now.elements.filter { $0.node.role == was.node.role && $0.name == was.name && !was.name.isEmpty }
+            guard e == epoch else { return nil }
+            if now.app.pid == s.app.pid, same.count == 1 { log?("found it again: \(what)"); d = await hands.perform(c.pointing(at: same[0].id), on: now); guard e == epoch else { return nil } }
+        }
         if !early { acted() }
         switch c { case .open, .url, .quit: await refresh(maxAge: 0); default: break }      // another app is in front now
         guard e == epoch else { return nil }
-        done.append("\(what) -> \(d.ok ? "ok" : d.text)")
+        var told = d.ok ? "ok" : d.text
+        if case .closeTabs = c { told = d.text }
+        done.append("\(what) -> \(told)")
         log?("\(early ? "early " : "")\(what) -> \(d.text)")
         return d.ok
     }
@@ -330,7 +347,7 @@ struct Did: Equatable { var text: String; var ok = true; var image: Data? = nil 
     private func reset() {
         epoch += 1
         trailing?.cancel(); main?.cancel(); dropAll(); answer(false)
-        main = nil; busy = false; base = ""; words = ""; talking = false; done = []; ran = []; lastLaunch = .distantPast; guess = ""; loose = nil; before = ""
+        main = nil; busy = false; base = ""; words = ""; talking = false; done = []; ran = []; lastLaunch = .distantPast; guess = ""; loose = nil; before = ""; guesses = 0
     }
     private func pause() { busy = false; main = nil; base = ""; ran = []; done = []; guess = ""; before = "" }
     private func close(_ said: String, _ what: [String]) {
@@ -341,7 +358,7 @@ struct Did: Equatable { var text: String; var ok = true; var image: Data? = nil 
         busy = false; base = ""; words = ""; done = []; ran = []; guess = ""; before = ""
         emit(.done)
     }
-    private func giveUp(_ why: String) { log?("gave up: \(why)"); reset(); emit(.problem(why)) }
+    private func giveUp(_ why: String) { log?("gave up: \(why)"); if !base.isEmpty { earlier.append("\"\(base)\" -> not finished: \(why)") }; reset(); emit(.problem(why)) }
     private func fail(_ e: Error) {
         switch e {
         case BrainError.overBudget: giveUp("Today's $1 is used up. Instant commands still work")
@@ -356,7 +373,8 @@ struct Did: Equatable { var text: String; var ok = true; var image: Data? = nil 
     }
     /// The same action on a newer list has another number, so it is known by what it touches.
     private func key(_ c: Command, _ s: Screen?) -> String {
-        if case .press(let n) = c { return "press \(s?[n].map { "\($0.node.role) \($0.name)" } ?? "\(n)")" }
+        // a video's picture and its title are two controls with one long name: the same thing twice
+        if case .press(let n) = c { return "press \(s?[n].map { $0.name.count > 16 ? $0.name : "\($0.node.role) \($0.name)" } ?? "\(n)")" }
         if case .open(let a) = c { return "open \(hands.apps[Words.norm(a).joined(separator: " ")] ?? a)".lowercased() }
         return "\(c)"
     }
@@ -366,6 +384,7 @@ struct Did: Equatable { var text: String; var ok = true; var image: Data? = nil 
         case .open(let a): return "open \(a)"
         case .quit(let a): return "quit \(a)"
         case .url(let u): return "go to \(u.prefix(80))"
+        case .closeTabs(let w): return "close the \(w) tabs"
         case .press(let n): return "press \(nm(n))"
         case .type(let n, let t, let e): return "type \"\(t.prefix(60))\" in \(nm(n))\(e ? " and press return" : "")"
         case .write(let t): return "write \"\(t.prefix(60))\""

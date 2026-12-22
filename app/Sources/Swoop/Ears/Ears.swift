@@ -17,6 +17,9 @@ final class Ears: @unchecked Sendable {
     func load() async -> Bool { await withCheckedContinuation { c in readQ.async { if self.mini == nil { self.mini = MiniEar.load() }; c.resume(returning: self.mini != nil) } } }
     func reset() { vad.async { self.end.reset(); self.lastText = ""; self.blanks = 0 } }
 
+    /// The Mac is playing something: a phrase must be clearly louder than what is left of it.
+    func echo(_ on: Bool) { vad.async { self.end.overEcho = on } }
+
     func feed(_ x: [Float]) {
         vad.async {
             for e in self.end.feed(x) {

@@ -12,8 +12,7 @@ final class StreamCursorModel {
     var label = ""
     var thinking = false
     var moving = false
-    var left = false                     // which way it faces
-    var lean = 0.0                       // degrees, nose up or down along its path
+    var heading = -40.0                  // degrees from straight up: along its path in flight, like an ordinary pointer at rest
     var pressT = 1.0                     // 0 -> 1 over one press: drives the ring and the squish (1 = at rest)
 }
 
@@ -114,16 +113,20 @@ public final class StreamCursor {
                 guard let self else { return }
                 let was = self.model.position, now = path.point(at: t), dx = now.x - was.x, dy = now.y - was.y
                 self.model.position = now
-                if abs(dx) > 0.6 { self.model.left = dx < 0 }
-                if hypot(dx, dy) > 0.6 { self.model.lean = max(-50, min(50, atan2(dy, max(abs(dx), 0.01)) * 180 / .pi)) }
+                // turn towards where it is going, and back to rest over the last part of the way
+                if hypot(dx, dy) > 0.6 { self.turn(to: raw > 0.8 ? Self.atRest : atan2(dy, dx) * 180 / .pi + 90, by: 0.16) }
                 if raw >= 1 { break }
                 try? await Task.sleep(for: .milliseconds(8))
             }
-            self?.model.moving = false; self?.model.lean = 12
+                        for _ in 0..<30 { guard !Task.isCancelled else { return }; self?.turn(to: Self.atRest, by: 0.2); try? await Task.sleep(for: .milliseconds(8)) }
+            self?.model.moving = false
         }
         fade(after: 2.5)
         return duration
     }
+
+    private static let atRest = -40.0
+    private func turn(to: Double, by: Double) { model.heading += remainder(to - model.heading, 360) * by }
 
     /// Driven frame by frame like the glide: SwiftUI's own keyframe animations did not tick in this overlay window.
     func press() {
@@ -174,18 +177,17 @@ struct StreamCursorView: View {
                 ZStack(alignment: .topLeading) {
                     Pulse(t: model.pressT)
                     // the tip of its beak is on the exact spot
-                    TimelineView(.animation(minimumInterval: 1 / 60)) { c in
-                        let t = c.date.timeIntervalSinceReferenceDate, peck = model.pressT < 0.35 ? sin(model.pressT / 0.35 * .pi) : 0
-                        Swallow(flying: true, flap: sin(t * (model.moving ? 34 : 20)) * (model.moving ? 1 : 0.6), open: peck > 0.4)
-                            .frame(width: 54, height: 54)
-                            .rotationEffect(.degrees(model.lean + peck * 22), anchor: UnitPoint(x: 1, y: 0.47))
-                            .offset(x: -54 + peck * 5, y: -25.4)
-                            .scaleEffect(x: model.left ? -1 : 1, y: 1, anchor: .topLeading)
-                            .shadow(color: .black.opacity(0.25), radius: 3, y: 3)
-                    }.frame(width: 54, height: 54, alignment: .topLeading)
+                    let dip = model.pressT < 0.35 ? sin(model.pressT / 0.35 * .pi) : 0
+                    ZStack {
+                        Swallow(fold: model.moving ? 0.75 : 0.25).stroke(Ink.white, style: .init(lineWidth: 3, lineJoin: .round))
+                        Swallow(fold: model.moving ? 0.75 : 0.25).fill(Ink.black)
+                    }
+                    .frame(width: 30, height: 30).animation(.easeOut(duration: 0.18), value: model.moving)
+                    .scaleEffect(1 - dip * 0.14, anchor: Swallow.beak).rotationEffect(.degrees(model.heading), anchor: Swallow.beak)
+                    .offset(x: -30 * Swallow.beak.x, y: -30 * Swallow.beak.y).shadow(color: .black.opacity(0.22), radius: 3, y: 2)
                     if !model.label.isEmpty || model.thinking {
                         Tag(text: model.thinking ? "Thinking" : model.label, pulsing: model.thinking)
-                            .offset(x: model.left ? 8 : -30, y: 30)
+                            .offset(x: 20, y: 26)
                     }
                 }
                 .offset(x: model.position.x, y: model.position.y)
@@ -203,8 +205,8 @@ private struct Pulse: View {
     var body: some View {
         let e = 1 - pow(1 - t, 3)
         Circle()
-            .stroke(Ink.rust, lineWidth: 2.6 - 1.4 * e)
-            .background(Circle().fill(Ink.rust.opacity(0.22 * (1 - e))))
+            .stroke(Ink.accent, lineWidth: 1.6 - 0.8 * e)
+            .background(Circle().fill(Ink.accent.opacity(0.12 * (1 - e))))
             .frame(width: 44, height: 44)
             .scaleEffect(0.1 + 0.9 * e)
             .opacity(t >= 1 ? 0 : 1 - e)
@@ -218,11 +220,11 @@ private struct Tag: View {
     let pulsing: Bool
     var body: some View {
         Text(text)
-            .font(.system(size: 12, weight: .semibold, design: .rounded))
+            .font(.system(size: 11.5, weight: .medium))
             .lineLimit(1)
             .foregroundStyle(.white)
             .padding(.horizontal, 7).padding(.vertical, 3.5)
-            .background(Ink.deep.opacity(0.94), in: Capsule())
+            .background(Ink.black.opacity(0.92), in: Capsule())
             .overlay(Capsule().strokeBorder(.white.opacity(0.15), lineWidth: 0.5))
             .phaseAnimator(pulsing ? [1.0, 0.55] : [1.0]) { v, o in v.opacity(o) } animation: { _ in .easeInOut(duration: 0.7) }
             .fixedSize()

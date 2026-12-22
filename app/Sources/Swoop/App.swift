@@ -15,10 +15,13 @@ enum Log {
     }
 }
 
-@MainActor final class AppController: NSObject, NSApplicationDelegate {
+@MainActor final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private let cost = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    func menuWillOpen(_ m: NSMenu) { cost.title = String(format: "%.1f¢ of $1 used today", budget.today * 100) }
     let model = BarModel(), overlay = Overlay(), hands = MacHands(), budget = Budget()
     private var panel: BarPanel!, session: Session?, item: NSStatusItem!
-    private let ears = Ears(), audio = AudioIO(voiceProcessing: false)
+    private let ears = Ears()
+    private lazy var mic = Mic(ears)
     private var monitors: [Any] = [], lastEsc = Date.distantPast, moved = 0.0, movedAt = Date.distantPast, hot: EventHotKeyRef?
     private static weak var me: AppController?
 
@@ -27,10 +30,12 @@ enum Log {
         LastFront.shared.start()
         panel = .make(model)
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        item.button?.image = NSImage(systemSymbolName: "bird.fill", accessibilityDescription: "Swoop")
-        let menu = NSMenu()
+        item.button?.image = Swallow.icon(18); item.button?.setAccessibilityLabel("Swoop")
+        let menu = NSMenu(); menu.delegate = self
+        menu.addItem(cost); menu.addItem(.separator())
         menu.addItem(withTitle: "Show Swoop (Control Option S)", action: #selector(show), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Settings and API key", action: #selector(openSettings), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Move it back to the top", action: #selector(home), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Teach it a word it mishears", action: #selector(openWords), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Open the log", action: #selector(openLog), keyEquivalent: "").target = self
         menu.addItem(.separator())
@@ -50,10 +55,10 @@ enum Log {
         model.send = { [weak self] t in self?.overlay.clear(); self?.model.words = t; self?.session?.wake(); self?.session?.hear(t, final: true) }
         model.toggleMic = { [weak self] in self?.toggleMic() }
         model.stop = { [weak self] in self?.session?.halt("Stopped") }
-        model.answer = { [weak self] in self?.session?.answer($0) }
+        model.reply = { [weak self] in self?.session?.answer($0) }
         hotkey(); watchHim()
         ears.onLevel = { [weak self] l in Task { @MainActor in self?.model.hear(l) } }
-        StreamCursor.shared.perch = { [weak self] in self.map { CGPoint(x: $0.panel.frame.midX - ($0.model.small ? 59 : 235) + 40, y: (NSScreen.screens.first?.frame.height ?? 900) - $0.panel.frame.maxY + 40) } }
+        StreamCursor.shared.perch = { [weak self] in self?.panel.mark }
         rest()
         ears.onFrame = { [weak self] f in Task { @MainActor in self?.heard(f) } }
         panel.orderFrontRegardless()
@@ -62,10 +67,11 @@ enum Log {
             let ok = await ears.load()
             if noKey { model.phase = .problem; model.note = "Add your API key: bird in the menu bar, Settings"; return }
             model.phase = ok ? .idle : .problem
-            model.note = ok ? "Press Control Option S and talk" : "The speech model didn't load. You can still type"
+            model.note = ok ? "" : "The speech model didn't load. You can still type"
         }
     }
 
+    @objc private func home() { panel.home() }
     @objc private func show() { panel.orderFrontRegardless(); panel.makeKey() }
     @objc private func openWords() { _ = Words.fixes(); NSWorkspace.shared.open(Words.file) }
     /// Nothing for 7 seconds: only the bird stays.
@@ -75,7 +81,7 @@ enum Log {
             let still = (model.phase == .idle || model.phase == .listening) && model.loud < 0.15 && session?.busy != true && !panel.isKeyWindow
             quiet = still ? quiet + 1 : 0
             let s = quiet >= (said ? 15 : 7)
-            if s != model.small { model.small = s; if s { model.words = ""; model.steps = [] } }
+            if s != model.small { model.small = s; if s { model.words = ""; model.steps = []; model.note = ""; model.finished = false; model.answer = false } }
         } }
     }
     private var quiet = 0, noKey = false
@@ -84,13 +90,13 @@ enum Log {
 
     private func toggleMic() {
         panel.orderFrontRegardless()
-        if model.mic { audio.stop(); ears.reset(); model.mic = false; if model.phase == .listening { model.phase = .idle }; model.note = "Mic off"; return }
+        if model.mic { mic.stop(); ears.reset(); model.mic = false; if model.phase == .listening { model.phase = .idle }; if model.phase == .idle { model.note = ""; model.words = "" }; return }
         Task {
             guard await AudioIO.askMic() else { model.phase = .problem; model.note = "Allow the mic in System Settings, Privacy"; return }
             guard AXIsProcessTrusted() else { model.phase = .problem; model.note = "Allow Swoop in System Settings, Privacy, Accessibility"; return }
             ears.reset()
-            do { let e = ears; try audio.start { e.feed($0) } } catch { model.phase = .problem; model.note = "Couldn't open the mic"; return }
-            model.mic = true; model.phase = .listening; model.note = "Listening"
+            do { try mic.start() } catch { model.phase = .problem; model.note = "Couldn't open the mic"; return }
+            model.mic = true; model.phase = .listening; model.note = ""; model.words = ""
             session?.wake()
         }
     }
@@ -99,23 +105,23 @@ enum Log {
         guard model.mic else { return }
         switch f {
         case .started: session?.wake()
-        case .partial(let t): model.words = t; quiet = 0; model.small = false; if session?.busy == false, model.phase == .listening { model.steps = []; model.note = "Listening" }; session?.hear(t, final: false)
+        case .partial(let t): model.words = t; quiet = 0; model.small = false; if session?.busy == false, model.phase == .listening { model.steps = []; model.note = ""; model.finished = false; model.answer = false }; session?.hear(t, final: false)
         case .final(let t): model.words = t; Log.line("heard: \(t)"); if session?.busy == false { overlay.clear() }; session?.hear(t, final: true)
         }
     }
 
     private func saw(_ e: Session.Event) {
-        model.spent = budget.today
+        model.spent = budget.today; model.finished = false
         let rest: BarModel.Phase = model.mic ? .listening : .idle
         switch e {
         case .doing(let t):
             let line = t.prefix(1).uppercased() + t.dropFirst()
-            model.phase = .acting; model.note = line; said = false; quiet = 0; model.small = false
+            model.phase = .acting; model.note = line; said = false; model.answer = false; quiet = 0; model.small = false
             if model.steps.last != line { model.steps.append(String(line.prefix(26))) }
-        case .say(let t): model.note = t; said = true
-        case .ask(let t): model.phase = rest; model.note = t; said = true; panel.orderFrontRegardless()
+        case .say(let t): model.note = t; said = true; model.answer = true
+        case .ask(let t): model.phase = rest; model.note = t; said = true; model.answer = true; panel.orderFrontRegardless()
         case .confirm(let t): model.phase = .confirm; model.note = t; panel.orderFrontRegardless()
-        case .done: model.phase = rest; if !said { model.note = model.steps.isEmpty ? "Didn't catch anything to do" : "Done" }; if !model.steps.isEmpty { model.hop += 1 }
+        case .done: model.phase = rest; Log.line(String(format: "spent today $%.4f", budget.today)); if !said { model.finished = !model.steps.isEmpty; if model.steps.isEmpty { model.note = "Nothing to do there" } }; if !model.steps.isEmpty { model.hop += 1 }
         case .stopped(let t): model.phase = rest; model.note = t
         case .problem(let t): model.phase = .problem; model.note = t
         case .listening: model.phase = rest
@@ -150,11 +156,14 @@ enum Log {
 @main enum Main {
     @MainActor static func main() {
         let args = CommandLine.arguments
+        if args.count > 2, args[1] == "--eval" { Eval.run(args[2], only: args.count > 3 ? args[3] : nil); return }
         if args.count > 1, args[1] == "--bench" { Bench.run(Array(args.dropFirst(2))); return }
         if args.count > 2, args[1] == "--hear" { Bench.hear(Array(args.dropFirst(2))); return }
         if args.count > 1, args[1] == "--look" { Bench.look(); return }
         if args.count > 2, args[1] == "--do" { _ = NSApplication.shared; Bench.real(args[2]); return }
         if args.count > 2, args[1] == "--picture" { _ = NSApplication.shared; Bench.picture(args[2]); return }
+        if args.count > 2, args[1] == "--echo" { Bench.echo(args[2]); return }
+        if args.count > 2, args[1] == "--icon" { _ = NSApplication.shared; Bench.save(AppIcon(), args[2], 1); return }
         if args.count > 1, args[1] == "--scroll" { Bench.scroll(); return }
         let app = NSApplication.shared, c = AppController()
         app.delegate = c

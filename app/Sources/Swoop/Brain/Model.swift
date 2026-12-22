@@ -63,44 +63,78 @@ final class CloudBrain: Brain, @unchecked Sendable {
                         "model": model, "stream": true, "max_tokens": 700, "temperature": 0, "stream_options": ["include_usage": true],
                         "messages": [["role": "system", "content": system], ["role": "user", "content": content]]]
                     if router { body["usage"] = ["include": true]; body["reasoning"] = hard ? ["effort": "low"] : ["enabled": false]; body["provider"] = route }
-                    var req = URLRequest(url: base.appendingPathComponent("chat/completions"))
-                    req.httpMethod = "POST"
-                    req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                    req.httpBody = try JSONSerialization.data(withJSONObject: body)
                     // counted before it is sent and corrected after: a call dropped halfway still cost money
-                    let guess = tally.guess(model, chars: text.count + system.count, image: a.image != nil)
-                    budget.add(guess); tally.sent(guess)
-                    let (bytes, resp) = try await net.bytes(for: req)
-                    let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                    guard code == 200 else {
-                        var why = ""
-                        for try await l in bytes.lines { why += l; if why.count > 200 { break } }
-                        throw BrainError.http(code, String(why.prefix(200)))
-                    }
-                    var buf = "", ended = false
-                    func flush(_ last: Bool) {
-                        while !ended, let nl = buf.firstIndex(of: "\n") {
-                            let line = String(buf[..<nl]); buf = String(buf[buf.index(after: nl)...])
-                            if let c = Command.parse(line) { out.yield(c); ended = c.ends }
+                    let guess = tally.guess(model, chars: text.count + system.count, image: a.image != nil), chars = text.count + system.count, race = Race()
+                    let one: @Sendable (Data, Int) async throws -> Void = { [self] sent, me in
+                        budget.add(guess); tally.sent(guess)
+                        var req = URLRequest(url: base.appendingPathComponent("chat/completions"))
+                        req.httpMethod = "POST"
+                        req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+                        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                        req.httpBody = sent
+                        let (bytes, resp) = try await net.bytes(for: req)
+                        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                        guard code == 200 else {
+                            var why = ""
+                            for try await l in bytes.lines { why += l; if why.count > 200 { break } }
+                            throw BrainError.http(code, String(why.prefix(200)))
                         }
-                        if last, !ended, let c = Command.parse(buf) { out.yield(c) }
-                    }
-                    for try await l in bytes.lines {
-                        guard l.hasPrefix("data: "), let d = try? JSONSerialization.jsonObject(with: Data(l.dropFirst(6).utf8)) as? [String: Any] else { continue }
-                        if let ch = (d["choices"] as? [[String: Any]])?.first, let t = (ch["delta"] as? [String: Any])?["content"] as? String { buf += t; flush(false) }
-                        if let u = d["usage"] as? [String: Any], let i = u["prompt_tokens"] as? Int {
-                            let real = u["cost"] as? Double ?? guess, c = (u["prompt_tokens_details"] as? [String: Any])?["cached_tokens"] as? Int ?? 0
-                            budget.add(real - guess); tally.finished(model, guess: guess, real: real, tokens: i, cached: c, chars: text.count + system.count, server: d["provider"] as? String ?? "?")
+                        var buf = "", ended = false
+                        func flush(_ last: Bool) {
+                            while !ended, let nl = buf.firstIndex(of: "\n") {
+                                let line = String(buf[..<nl]); buf = String(buf[buf.index(after: nl)...])
+                                if let c = Command.parse(line) { out.yield(c); ended = c.ends }
+                            }
+                            if last, !ended, let c = Command.parse(buf) { out.yield(c) }
                         }
+                        for try await l in bytes.lines {
+                            guard l.hasPrefix("data: "), let d = try? JSONSerialization.jsonObject(with: Data(l.dropFirst(6).utf8)) as? [String: Any] else { continue }
+                            if let ch = (d["choices"] as? [[String: Any]])?.first, let t = (ch["delta"] as? [String: Any])?["content"] as? String, !t.isEmpty {
+                                guard race.mine(me) else { throw CancellationError() }          // the other server spoke first
+                                buf += t; flush(false)
+                            }
+                            if let u = d["usage"] as? [String: Any], let i = u["prompt_tokens"] as? Int {
+                                let real = u["cost"] as? Double ?? guess, c = (u["prompt_tokens_details"] as? [String: Any])?["cached_tokens"] as? Int ?? 0
+                                budget.add(real - guess); tally.finished(model, guess: guess, real: real, tokens: i, cached: c, chars: chars, server: d["provider"] as? String ?? "?")
+                            }
+                        }
+                        if race.mine(me) { flush(true) }
                     }
-                    flush(true)
+                    let first = try JSONSerialization.data(withJSONObject: body)
+                    var other = body; other["provider"] = ["order": Array(Self.servers.reversed()), "max_price": ["prompt": 0.16, "completion": 0.7]] as [String: Any]
+                    let second = hard || !router ? nil : try JSONSerialization.data(withJSONObject: other)
+                    try await withThrowingTaskGroup(of: Bool.self) { g in
+                        g.addTask { do { try await one(first, 1); return race.won(1) } catch { if race.asked, !race.won(1), !Task.isCancelled { return false }; throw error } }
+                        if let second {
+                            g.addTask {
+                                try await Task.sleep(for: .seconds(2))
+                                guard race.ask() else { return false }
+                                self.tally.askedTwice()
+                                do { try await one(second, 2); return race.won(2) } catch { return false }       // only a helper: its own trouble is not his
+                            }
+                        }
+                        while let won = try await g.next() { if won { break } }
+                        g.cancelAll()
+                    }
+                    guard race.spoken || Task.isCancelled else { throw URLError(.timedOut) }
                     out.finish()
                 } catch { out.finish(throwing: error) }
             }
             out.onTermination = { _ in job.cancel() }
         }
     }
+}
+
+/// Two servers may be asked the same thing. The first to say a word is the only one listened to.
+final class Race: @unchecked Sendable {
+    private let lock = NSLock()
+    private var winner = 0, second = false
+    func mine(_ n: Int) -> Bool { lock.lock(); defer { lock.unlock() }; if winner == 0 { winner = n }; return winner == n }
+    func won(_ n: Int) -> Bool { lock.lock(); defer { lock.unlock() }; return winner == n }
+    /// Ask a second server? Only while nobody has said anything.
+    func ask() -> Bool { lock.lock(); defer { lock.unlock() }; second = winner == 0; return second }
+    var asked: Bool { lock.lock(); defer { lock.unlock() }; return second }
+    var spoken: Bool { lock.lock(); defer { lock.unlock() }; return winner != 0 }
 }
 
 /// What the AI cost today. Stops at the cap.
@@ -133,13 +167,15 @@ final class Tally: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         return Double(chars) * (rate[model] ?? (model.contains("terra") ? 4e-7 : 1.3e-8)) + (image ? 0.002 : 0)
     }
+    private(set) var twice = 0
+    func askedTwice() { lock.lock(); twice += 1; lock.unlock() }
     func sent(_ g: Double) { lock.lock(); calls += 1; dollars += g; lock.unlock() }
     func finished(_ model: String, guess: Double, real: Double, tokens t: Int, cached c: Int, chars: Int, server: String) {
         lock.lock(); defer { lock.unlock() }
         ended += 1; tokens += t; cached += c; dollars += real - guess; servers[server, default: 0] += 1
         let r = real / Double(max(1, chars)); rate[model] = rate[model].map { $0 * 0.9 + r * 0.1 } ?? r
     }
-    var line: String { String(format: "%d calls (%d dropped halfway), %d tokens read, %d%% from memory, $%.5f, servers %@", calls, calls - ended, tokens, tokens == 0 ? 0 : cached * 100 / tokens, dollars, servers.sorted { $0.value > $1.value }.map { "\($0.key) \($0.value)" }.joined(separator: ", ")) }
+    var line: String { String(format: "%d calls (%d dropped halfway, %d asked a second server), %d tokens read, %d%% from memory, $%.5f, servers %@", calls, calls - ended, twice, tokens, tokens == 0 ? 0 : cached * 100 / tokens, dollars, servers.sorted { $0.value > $1.value }.map { "\($0.key) \($0.value)" }.joined(separator: ", ")) }
 }
 
 /// Your own key and server, in a file only you can read. Nothing is built into the app.

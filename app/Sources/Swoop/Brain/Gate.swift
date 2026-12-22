@@ -9,7 +9,8 @@ enum Gate {
         (#"\b(post|publish|tweet)\b"#, "post something"), (#"\b(delete|remove|trash|erase|discard)\b"#, "delete something"), (#"\b(submit|confirm)\b"#, "submit this")]
     private static let risky: [String: String] = [
         "cmd+return": "send a message", "cmd+shift+d": "send a message", "cmd+delete": "delete something", "cmd+shift+delete": "empty the trash",
-        "cmd+q": "quit this app", "alt+cmd+escape": "force quit an app"]
+        "cmd+q": "quit this app", "alt+cmd+escape": "force quit an app",
+        "cmd+shift+w": "close the whole window, every tab in it", "alt+cmd+w": "close every other tab"]
     static let chats: Set<String> = ["net.whatsapp.WhatsApp", "com.apple.MobileSMS", "com.tinyspeck.slackmacgap", "com.hnc.Discord",
                                      "ru.keepcoder.Telegram", "com.apple.mail", "com.microsoft.teams2"]
     static let terminals: Set<String> = ["com.apple.Terminal", "com.googlecode.iterm2", "dev.warp.Warp-Stable", "com.mitchellh.ghostty", "net.kovidgoyal.kitty"]
@@ -49,6 +50,12 @@ enum Gate {
             return n.range(of: #"(?i)terminal|iterm|warp|ghostty|kitty|claude|code|xcode"#, options: .regularExpression) != nil ? .ask("quit \(n), it may be working") : .ok
         default: return .ok
         }
+    }
+
+    /// "Reply" opens a box the first time and posts it the second: with words already in the box, it posts.
+    static func posts(_ e: Element?, _ s: Screen) -> Bool {
+        guard let n = e?.name.lowercased(), ["reply", "comment", "reply all"].contains(n) else { return false }
+        return s.elements.contains { ["AXTextArea", "AXTextField"].contains($0.node.role) && !$0.node.value.isEmpty && $0.node.value != $0.name && $0.name.range(of: "(?i)reply|comment", options: .regularExpression) != nil }
     }
 
     static func normKeys(_ k: String) -> String {

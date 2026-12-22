@@ -4,7 +4,7 @@ import ApplicationServices
 /// A pretend Mac: a made-up screen, and every action is only written down.
 @MainActor final class FakeHands: Hands {
     var apps = ["spotify": "Spotify", "notes": "Notes", "safari": "Safari", "calculator": "Calculator", "mail": "Mail", "claude": "Claude", "claude code": "Claude", "xcode": "Xcode"]
-    var screen: Screen, did: [(Command, Date)] = [], moves: [Reflex.Move] = [], change = true, typedIn: [String] = []
+    var screen: Screen, did: [(Command, Date)] = [], moves: [Reflex.Move] = [], change = true, typedIn: [String] = [], goneOnce = false
     static let inside: [String: [(String, String)]] = ["Calculator": [("AXStaticText", "0")] + "0123456789".map { ("AXButton", String($0)) } + [("AXButton", "Multiply"), ("AXButton", "Equals")],
         "Notes": [("AXButton", "New Note"), ("AXRow", "Shopping"), ("AXTextArea", "Note body")], "Mail": [("AXButton", "New Message"), ("AXButton", "Reply")],
         "Claude": [("AXButton", "New session"), ("AXButton", "Show sidebar"), ("AXRow", "Physics notes"), ("AXTextArea", "Message Claude")]]
@@ -19,6 +19,7 @@ import ApplicationServices
     }
     func look() async -> Screen { screen.at = Date(); return screen }
     func perform(_ c: Command, on s: Screen) async -> Did {
+        if goneOnce { goneOnce = false; screen.elements = Self.make([("AXButton", "Back")] + screen.elements.map { ($0.node.role, $0.name) }); return .gone }      // the page redrew itself
         did.append((c, Date()))
         if case .open(let a) = c {
             screen.app = .init(bundleId: a, pid: 100 + abs(a.lowercased().hashValue % 9999), name: a); screen.elements = Self.make(Self.inside[a] ?? [("AXButton", "\(a) menu")]); return Did(text: "ok")
@@ -158,20 +159,20 @@ extension Bench {
 
 import SwiftUI
 extension Bench {
-    /// Every look of the bar and the bird in one picture.
+    /// Every look of the bar, light and dark, in one picture.
     @MainActor static func picture(_ to: String) {
-        func bar(_ f: (BarModel) -> Void) -> BarModel { let m = BarModel(); m.phase = .idle; m.note = "Press Control Option S and talk"; m.spent = 0.004; f(m); return m }
-        let all = [bar { $0.phase = .loading; $0.note = "Waking up" }, bar { _ in }, bar { $0.phase = .listening; $0.mic = true; $0.loud = 0.8; $0.words = "open Spotify and then play"; $0.note = "Listening" },
-                   bar { $0.phase = .acting; $0.mic = true; $0.words = "open Spotify and then play some jazz"; $0.steps = ["Open Spotify", "Go to spotify:search:jazz"]; $0.note = "Press \"Jazz Classics\"" },
-                   bar { $0.phase = .confirm; $0.mic = true; $0.words = "tell Sam I'll be there at six"; $0.note = "Send this message? \"I'll be there at six\"" },
-                   bar { $0.phase = .problem; $0.note = "I got stuck, so I stopped"; $0.words = "find the thing" }, bar { $0.small = true; $0.phase = .listening; $0.mic = true }]
-        func col(_ d: ColorScheme) -> some View { VStack(spacing: 14) { ForEach(all.indices, id: \.self) { BarView(m: all[$0]) } }.padding(24).background(d == .dark ? Color(white: 0.2) : Color(white: 0.93)).environment(\.colorScheme, d) }
-        let birds = HStack(spacing: 20) { Swallow().frame(width: 160, height: 160); Swallow(flap: 1, tilt: -10, open: true).frame(width: 160, height: 160); Swallow(flying: true, flap: 1).frame(width: 160, height: 160); Swallow(flying: true, flap: -0.8, open: true).frame(width: 160, height: 160); Swallow(shut: 1).frame(width: 160, height: 160) }.padding(20).background(Color(white: 0.86))
-        let host = NSHostingView(rootView: VStack(spacing: 0) { HStack(alignment: .top, spacing: 0) { col(.light); col(.dark) }; birds })
-        host.frame = NSRect(origin: .zero, size: host.fittingSize)
-        let w = NSWindow(contentRect: host.frame, styleMask: .borderless, backing: .buffered, defer: false); w.contentView = host; host.layoutSubtreeIfNeeded()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.6))
-        if let r = host.bitmapImageRepForCachingDisplay(in: host.bounds) { host.cacheDisplay(in: host.bounds, to: r); try? r.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: to)) }
+        func bar(_ f: (BarModel) -> Void) -> BarModel { let m = BarModel(); m.phase = .idle; m.spent = 0.004; f(m); return m }
+        let all = [bar { $0.small = true; $0.phase = .listening; $0.mic = true }, bar { _ in }, bar { $0.phase = .listening; $0.mic = true; $0.loud = 0.8; $0.words = "Open Spotify and then play" },
+                   bar { $0.phase = .acting; $0.mic = true; $0.words = "Open Spotify and then play some jazz"; $0.note = "Open Spotify" },
+                   bar { $0.phase = .listening; $0.mic = true; $0.words = "Open Spotify and then play some jazz"; $0.note = "Press \"Jazz Classics\""; $0.finished = true },
+                   bar { $0.phase = .confirm; $0.mic = true; $0.words = "Tell Sam I'll be there at six"; $0.note = "Send this message? \"I'll be there at six\"" },
+                   bar { $0.phase = .idle; $0.words = "What does the total say?"; $0.note = "The total is 1,284."; $0.answer = true }]
+        func col(_ d: ColorScheme) -> some View { VStack(spacing: 18) { ForEach(all.indices, id: \.self) { BarView(m: all[$0], still: true).modifier(Lift()) } }.padding(40).background(d == .dark ? Color(white: 0.2) : Color(white: 0.97)).environment(\.colorScheme, d) }
+        save(HStack(alignment: .top, spacing: 0) { col(.light); col(.dark) }, to, 2)
+    }
+    @MainActor static func save(_ v: some View, _ to: String, _ scale: CGFloat) {
+        let r = ImageRenderer(content: v); r.scale = scale
+        if let c = r.cgImage { try? NSBitmapImageRep(cgImage: c).representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: to)) }
     }
     /// Does "down" really go down? Tried on a little window of its own.
     @MainActor static func scroll() {
@@ -186,4 +187,23 @@ extension Bench {
         }
         app.run()
     }
+}
+
+extension Bench {
+    /// Plays a sound file on the speakers with the mic open, first with the plain mic and then the way Swoop listens. Prints how many of the file's words got in.
+    @MainActor static func echo(_ file: String) {
+        Task { @MainActor in
+            guard await AudioIO.askMic() else { print("no mic permission"); exit(1) }
+            let ears = Ears(); guard await ears.load() else { exit(1) }
+            let count = Heard(); let top = Top(); ears.onFrame = { switch $0 { case .started: count.log("started"); case .partial(let t): count.log("partial \(Words.norm(t).count)"); case .final(let t): count.add(t); count.log("final \(Words.norm(t).count)") } }; ears.onLevel = { top.see($0) }
+            func play() async { let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/afplay"); p.arguments = [file]; try? p.run(); while p.isRunning { try? await Task.sleep(for: .milliseconds(100)) }; try? await Task.sleep(for: .seconds(1)) }
+            let plain = AudioIO(voiceProcessing: false); try? plain.start { ears.feed($0) }
+            await play(); plain.stop(); print("plain mic: \(count.take()) words of the file taken as his, loudest \(top.take())")
+            ears.reset(); let mic = Mic(ears); try? mic.start()
+            await play(); mic.stop(); print("Swoop's mic: \(count.take()) words of the file taken as his, loudest \(top.take())"); exit(0)
+        }
+        RunLoop.main.run()
+    }
+    final class Top: @unchecked Sendable { private var m: Float = 0; private let l = NSLock(); func see(_ x: Float) { l.lock(); m = max(m, x); l.unlock() }; func take() -> Float { l.lock(); defer { m = 0; l.unlock() }; return m } }
+    final class Heard: @unchecked Sendable { private var n = 0; private let l = NSLock(); func log(_ s: String) { print("   ", s) }; func add(_ t: String) { l.lock(); n += Words.norm(t).count; l.unlock() }; func take() -> Int { l.lock(); defer { n = 0; l.unlock() }; return n } }
 }

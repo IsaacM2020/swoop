@@ -1,0 +1,57 @@
+[
+ {
+  "v": "v0.1",
+  "when": "first build",
+  "measured": "22 December 2026",
+  "changed": [
+   "Acts while you are still talking",
+   "Reads the screen as a numbered list, not a picture",
+   "Asks before sending, deleting or buying"
+  ],
+  "facts": {
+   "Automatic tests": 16,
+   "Lines of code": "2,970",
+   "Takes a video for your voice": "Yes",
+   "Can be moved": "No",
+   "Which AI server": "Whichever was fastest right then"
+  }
+ },
+ {
+  "v": "v0.2",
+  "when": "cheaper",
+  "measured": "22 December 2026",
+  "changed": [
+   "Picks two cheap, fast servers that remember the screen",
+   "Puts your words last, so most of each question is nearly free",
+   "Learns words it mishears, and joins sentences cut in two",
+   "A bird on a wire"
+  ],
+  "facts": {
+   "Automatic tests": 25,
+   "Lines of code": "3,300",
+   "Takes a video for your voice": "Yes",
+   "Can be moved": "No",
+   "Which AI server": "Two picked by price and speed"
+  }
+ },
+ {
+  "v": "v0.3",
+  "when": "calmer",
+  "measured": "22 December 2026",
+  "changed": [
+   "New minimal look, and you can drag it anywhere",
+   "Ignores videos and music your Mac is playing",
+   "Closes only the tabs you name, and asks before closing a whole window",
+   "Finds a button again if the page moved it",
+   "Makes fewer guesses ahead, and none when a sentence is left hanging",
+   "Asks a second server if the first is slow"
+  ],
+  "facts": {
+   "Automatic tests": 37,
+   "Lines of code": "3,500",
+   "Takes a video for your voice": "No",
+   "Can be moved": "Yes",
+   "Which AI server": "The same two, with the second as a backup"
+  }
+ }
+]

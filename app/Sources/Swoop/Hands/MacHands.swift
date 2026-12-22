@@ -103,7 +103,7 @@ final class LastFront: @unchecked Sendable {
 
     func perform(_ c: Command, on s: Screen) async -> Did {
         let pid = s.app.pid
-        let missing = Did(text: "that control is gone", ok: false), notFront = Did(text: "\(s.app.name) would not come to the front, nothing was sent", ok: false)
+        let missing = Did.gone, notFront = Did(text: "\(s.app.name) would not come to the front, nothing was sent", ok: false)
         switch c {
         case .open(let said):
             let n = Words.norm(said).joined(separator: " ")
@@ -119,6 +119,28 @@ final class LastFront: @unchecked Sendable {
             let browser = NSWorkspace.shared.urlForApplication(toOpen: url), ok = NSWorkspace.shared.open(url)
             for _ in 0..<40 where ok && NSWorkspace.shared.frontmostApplication?.bundleURL?.standardizedFileURL != browser?.standardizedFileURL { try? await Task.sleep(for: .milliseconds(50)) }
             return Did(text: "opened it", ok: ok)
+        case .closeTabs(let w):
+            let chrome = s.app.bundleId == "com.google.Chrome", app = chrome ? "com.google.Chrome" : "com.apple.Safari", title = chrome ? "title" : "name"
+            guard NSWorkspace.shared.runningApplications.contains(where: { $0.bundleIdentifier == app }) else { return Did(text: "no browser is open", ok: false) }
+            // the word was cut down to letters, numbers, dots and dashes when it was read, so it can't break out of this script
+            let script = """
+            tell application id "\(app)"
+              set n to 0
+              repeat with w in windows
+                repeat with i from (count of tabs of w) to 1 by -1
+                  set t to tab i of w
+                  if ((URL of t as text) contains "\(w)") or ((\(title) of t as text) contains "\(w)") then
+                    close t
+                    set n to n + 1
+                  end if
+                end repeat
+              end repeat
+              return n
+            end tell
+            """
+            var err: NSDictionary?
+            guard let r = NSAppleScript(source: script)?.executeAndReturnError(&err), err == nil else { return Did(text: "couldn't read the tabs: allow Swoop to control the browser in Privacy, Automation", ok: false) }
+            return Did(text: "closed \(r.int32Value) tabs")
         case .press(let n):
             guard let e = s[n], let f = await off({ $0.axFrame(pid: pid, ref: e.node.ref) }) ?? nil else { return missing }
             await aim(f, e.name)
