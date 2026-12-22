@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import CoreGraphics
 
@@ -41,7 +42,21 @@ public enum Input {
     private static func post(_ e: CGEvent?) {
         guard let e else { return }
         e.setIntegerValueField(.eventSourceUserData, value: tag)
+        if let p = Rig.pid { e.postToPid(pid_t(p)); return }
         e.post(tap: .cghidEventTap)
+    }
+
+    /// Only moves the pointer: menus that open under the mouse need this.
+    /// The play/pause key of the keyboard: macOS sends it to whatever played last.
+    static func playPause() {
+        for down in [true, false] {
+            NSEvent.otherEvent(with: .systemDefined, location: .zero, modifierFlags: .init(rawValue: down ? 0xA00 : 0xB00), timestamp: 0, windowNumber: 0, context: nil, subtype: 8, data1: (16 << 16) | ((down ? 0xA : 0xB) << 8), data2: -1)?.cgEvent?.post(tap: .cghidEventTap)
+        }
+    }
+    public static func move(x: Double, y: Double) {
+        let src = CGEventSource(stateID: .hidSystemState), to = CGPoint(x: x, y: y)
+        post(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: x - 3, y: y), mouseButton: .left)); usleep(15_000)
+        post(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: to, mouseButton: .left))
     }
 
     public static func sendKeys(_ combo: String) throws {

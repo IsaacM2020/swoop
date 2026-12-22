@@ -39,13 +39,16 @@ final class MiniEar: @unchecked Sendable {
     #endif
 
     /// Load and warm the model, blocking. nil if it is missing or Core ML refused it.
-    static func load(from dir: URL = modelURL) -> MiniEar? {
+    static func load(from dir: URL = modelURL) -> MiniEar? { load(dir, ultra: false) }
+    /// Parakeet Ultra, if this Mac already has it in FluidAudio's folder.
+    static func loadUltra() -> MiniEar? { load(FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/FluidAudio/Models/parakeet-ultra"), ultra: true) }
+    private static func load(_ dir: URL, ultra: Bool) -> MiniEar? {
         #if canImport(FluidAudio)
-        guard installed(at: dir) else { return nil }
+        guard ultra ? FileManager.default.fileExists(atPath: dir.appendingPathComponent("Encoder.mlmodelc/coremldata.bin").path) : installed(at: dir) else { return nil }
         let box = Box<MiniEar>()
         Task.detached(priority: .userInitiated) {
             do {
-                let models = try await AsrModels.load(from: dir, version: .fluidParakeetMini)
+                let models = try await AsrModels.load(from: dir, version: ultra ? .v3 : .fluidParakeetMini)
                 let asr = AsrManager()
                 try await asr.initialize(models: models)
                 _ = try? await asr.transcribe([Float](repeating: 0, count: Endpointer.rate / 2))   // first read pays the warm-up

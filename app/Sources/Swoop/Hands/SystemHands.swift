@@ -25,6 +25,7 @@ public final class SystemHands: AXProvider, @unchecked Sendable {
     }
 
     public func frontApp() throws -> HandsAppInfo {
+        if let p = Rig.pid { return HandsAppInfo(bundleId: "com.apple.Safari", pid: p, name: "Safari") }
         guard let a = NSWorkspace.shared.frontmostApplication else { throw HandsError.code("NO_FRONT_APP") }
         if a.processIdentifier == getpid(), let b = LastFront.shared.app { return info(b) }
         return info(a)
@@ -152,10 +153,11 @@ public final class SystemHands: AXProvider, @unchecked Sendable {
         for var p in picks {
             p.node.ref = "s\(mine):\(p.node.ref)"
             if let src = p.source as? AXElementSource { table[p.node.ref] = src.element }
+            if p.node.role == "AXWebArea", let e = table[p.node.ref] { p.node.value = address(e) }
             out.append(p.node)
         }
         lock.lock()
-        refs[pid] = (refs[pid] ?? [:]).filter { (Int($0.key.dropFirst().prefix { $0 != ":" }) ?? 0) > mine - 6 }.merging(table) { $1 }
+        refs[pid] = (refs[pid] ?? [:]).filter { (Int($0.key.dropFirst().prefix { $0 != ":" }) ?? 0) > mine - 6 || $0.key.hasPrefix("f") }.merging(table) { $1 }
         lock.unlock()
         return out
     }
@@ -215,6 +217,78 @@ public final class SystemHands: AXProvider, @unchecked Sendable {
         guard index >= 0, index < ws.count else { return false }
         return AXUIElementSetAttributeValue(ws[index], kAXMinimizedAttribute as CFString,
                                             minimised ? kCFBooleanTrue : kCFBooleanFalse) == .success
+    }
+
+    private func address(_ web: AXUIElement) -> String { let u = attr(web, "AXURL"); return (u as? URL)?.absoluteString ?? (u as? String) ?? "" }
+
+    /// The names along the top of the screen: File, Edit, View.
+    public func menuNames(pid: Int) -> [String] { Array(((try? menuList(pid: pid, path: [])) ?? []).map(\.title).filter { $0 != "Apple" }.prefix(14)) }
+
+    /// "File > Export as PDF": each step by its exact name, or else the only one that starts with or contains it.
+    public func menuPath(pid: Int, _ said: [String]) -> [String]? {
+        var path: [String] = []
+        for step in said {
+            guard let items = try? menuList(pid: pid, path: path).filter(\.enabled) else { return nil }
+            let plain = { (s: String) in s.lowercased().replacingOccurrences(of: "…", with: "").replacingOccurrences(of: "...", with: "").trimmingCharacters(in: .whitespaces) }, want = plain(step)
+            let same = items.filter { plain($0.title) == want }, start = items.filter { plain($0.title).hasPrefix(want) }, has = items.filter { plain($0.title).contains(want) }
+            guard let hit = same.first ?? (start.count == 1 ? start.first : nil) ?? (has.count == 1 ? has.first : nil) else { return nil }
+            path.append(hit.title)
+        }
+        return path
+    }
+
+    /// What he has marked with the mouse, if anything.
+    public func selection(pid: Int) -> String {
+        guard let f = attr(AXUIElementCreateApplication(pid_t(pid)), kAXFocusedUIElementAttribute), CFGetTypeID(f) == AXUIElementGetTypeID() else { return "" }
+        let e = f as! AXUIElement
+        return string(e, kAXSubroleAttribute) == "AXSecureTextField" ? "" : string(e, kAXSelectedTextAttribute)
+    }
+
+    /// All the words of the page or window, also the part he would have to scroll to.
+    public func words(pid: Int, limit: Int) -> String {
+        guard let root = try? rootWindow(pid) else { return "" }
+        var queue = [root], head = 0, web: AXUIElement?
+        while head < queue.count, head < 400, web == nil {
+            let e = queue[head]; head += 1
+            if string(e, kAXRoleAttribute) == "AXWebArea" { web = e } else { queue += (attr(e, kAXChildrenAttribute) as? [AXUIElement]) ?? [] }
+        }
+        // a browser hands over the whole page in one go
+        if let w = web, let a = attr(w, "AXStartTextMarker"), let b = attr(w, "AXEndTextMarker") {
+            var range: CFTypeRef?, text: CFTypeRef?
+            if AXUIElementCopyParameterizedAttributeValue(w, "AXTextMarkerRangeForUnorderedTextMarkers" as CFString, [a, b] as CFArray, &range) == .success, let range,
+               AXUIElementCopyParameterizedAttributeValue(w, "AXStringForTextMarkerRange" as CFString, range, &text) == .success, let t = text as? String, t.count > 40 { return String(t.prefix(limit)) }
+        }
+        var out = "", last = "", stack = [web ?? root], n = 0
+        let end = Date().addingTimeInterval(2.5)
+        while let e = stack.popLast(), out.count < limit, n < 6000, Date() < end {
+            n += 1
+            let s = AXElementSource(e)
+            if s.subrole == "AXSecureTextField" { continue }
+            if ["AXStaticText", "AXTextArea", "AXTextField", "AXHeading"].contains(s.role) { let t = s.value.isEmpty ? s.title : s.value; if !t.isEmpty, t != last { out += t + "\n"; last = t } }
+            stack += s.children().reversed().compactMap { ($0 as? AXElementSource)?.element }
+        }
+        return String(out.prefix(limit))
+    }
+
+    /// Bring a control that is scrolled away into view.
+    public func reveal(pid: Int, ref: String) { if let e = element(pid, ref) { AXUIElementPerformAction(e, "AXScrollToVisible" as CFString) } }
+
+    /// What is under a point, by its own name or that of the nearest thing around it that has one.
+    public func under(pid: Int, x: Double, y: Double, press: Bool = false) -> String {
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(AXUIElementCreateApplication(pid_t(pid)), Float(x), Float(y), &hit) == .success, var e = hit else { return "" }
+        var name = ""
+        for _ in 0..<5 {
+            let s = AXElementSource(e)
+            if name.isEmpty { name = SnapshotWalker.baseName(s); if name.isEmpty, s.role == "AXStaticText" { name = s.value } }
+            if ["AXButton", "AXLink", "AXMenuItem", "AXRadioButton", "AXCheckBox", "AXPopUpButton", "AXTextField", "AXTextArea", "AXComboBox"].contains(s.role) {
+                if press { if AXUIElementPerformAction(e, kAXPressAction as CFString) != .success { AXUIElementSetAttributeValue(e, kAXFocusedAttribute as CFString, kCFBooleanTrue) } }
+                break
+            }
+            guard let p = attr(e, kAXParentAttribute), CFGetTypeID(p) == AXUIElementGetTypeID() else { break }
+            e = p as! AXUIElement
+        }
+        return name
     }
 
     private func element(_ pid: Int, _ ref: String) -> AXUIElement? {

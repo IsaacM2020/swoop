@@ -44,25 +44,63 @@ final class LastFront: @unchecked Sendable {
     func look() async -> Screen {
         guard let app = try? sys.frontApp() else { return Screen(app: .init(bundleId: "", pid: 0, name: "nothing")) }
         if Gate.isHidden(app) { return Screen(app: app, hidden: true) }
-        let nodes = await off { try $0.axSnapshot(pid: app.pid, maxNodes: 320, listPreview: 12) } ?? []
-        return Screen.build(app, nodes)
+        let pid = app.pid, extra = found.pid == pid && Date().timeIntervalSince(found.at) < 12 ? found.nodes : []
+        let r = await off { h in (try h.axSnapshot(pid: pid, maxNodes: 1500, listPreview: 40), h.menuNames(pid: pid), h.selection(pid: pid)) }
+        var nodes = r?.0 ?? []
+        let web = nodes.first { $0.role == "AXWebArea" && !$0.value.isEmpty }, title = nodes.first { $0.role == "AXWindow" }?.label ?? ""
+        nodes.removeAll { $0.role == "AXWindow" || $0.role == "AXWebArea" }
+        var s = Screen.build(app, nodes)
+        s.title = title.isEmpty ? web?.label ?? "" : title; s.url = web?.value ?? ""; s.menus = r?.1 ?? []; s.selected = r?.2 ?? ""
+        for n in extra { let id = s.elements.count + 1; s.elements.append(Element(id: id, node: n)); s.found.append(id) }
+        return s
     }
+    private var found: (pid: Int, nodes: [SnapNode], at: Date) = (0, [], .distantPast)
+    private var last: (name: String, at: Date) = ("", .distantPast)
+    private var shot: CGRect?                       // the window as it was when its picture was taken
+
+    func read(_ s: Screen) async -> String { s.hidden ? "" : await off { $0.words(pid: s.app.pid, limit: 9000) } ?? "" }
+
+    private func spot(_ x: Int, _ y: Int, _ pid: Int) -> CGPoint? {
+        guard let b = shot ?? Capture.bounds(pid: pid) else { return nil }
+        return CGPoint(x: b.minX + b.width * Double(x) / 1000, y: b.minY + b.height * Double(y) / 1000)
+    }
+    func under(_ x: Int, _ y: Int, _ s: Screen) async -> String {
+        guard let p = spot(x, y, s.app.pid) else { return "" }
+        return await off { $0.under(pid: s.app.pid, x: p.x, y: p.y) } ?? ""
+    }
+    /// A real click. In a test it goes to the test window alone.
+    private func click(_ x: Double, _ y: Double, _ kind: String, _ pid: Int) async {
+        if Rig.pid != nil { _ = await off { $0.under(pid: pid, x: x, y: y, press: true) }; return }
+        try? sys.pointer(x: x, y: y, kind: kind, restore: true)
+    }
+    private func inside(_ f: [Double], _ pid: Int) -> Bool { Capture.bounds(pid: pid)?.contains(CGPoint(x: f[0] + f[2] / 2, y: f[1] + f[3] / 2)) ?? true }
 
     func picture(_ s: Screen) async -> Data? {
         if s.hidden || Gate.isHidden(s.app) { return nil }
+        shot = Capture.bounds(pid: s.app.pid)
         return try? await sys.captureWindow(pid: s.app.pid)
     }
 
     func clearDrawings() { onClear?() }
 
     func reflex(_ m: Reflex.Move) async -> Did {
+        if Rig.pid != nil { guard case .run = m else { return Did(text: "not in a test", ok: false) } }
         func script(_ s: String) -> Bool { var e: NSDictionary?; NSAppleScript(source: s)?.executeAndReturnError(&e); return e == nil }
         switch m {
         case .run(let c): return await perform(c, on: Screen(app: (try? sys.frontApp()) ?? .init(bundleId: "", pid: 0, name: "")))
         case .volume(let n): return Did(text: "volume \(n)", ok: script("set volume output volume \(n)"))
         case .volumeBy(let n): return Did(text: n > 0 ? "louder" : "quieter", ok: script("set volume output volume ((output volume of (get volume settings)) + \(n))"))
         case .media(let c):
-            guard NSWorkspace.shared.runningApplications.contains(where: { $0.bundleIdentifier == "com.spotify.client" }) else { return Did(text: "Spotify isn't open", ok: false) }
+            let spotify = NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == "com.spotify.client" }
+            // "pause" means what is playing now. When that is not Spotify, it is a video: the keyboard's own play/pause key reaches it
+            if !spotify || c == "playpause" {
+                var e: NSDictionary?
+                let playing = spotify && NSAppleScript(source: "tell application id \"com.spotify.client\" to player state as string")?.executeAndReturnError(&e).stringValue == "playing"
+                if !playing {
+                    guard spotify || c == "playpause" || c == "pause" || c == "play" else { return Did(text: "Spotify isn't open", ok: false) }
+                    Input.playPause(); return Did(text: "play or pause")
+                }
+            }
             return Did(text: c, ok: script("tell application id \"com.spotify.client\" to \(c)"))
         case .clear: onClear?(); return Did(text: "cleared")
         }
@@ -70,6 +108,7 @@ final class LastFront: @unchecked Sendable {
 
     /// Keys and clicks go to whatever is in front, so the right app must be there first. If not, nothing is sent.
     private func front(_ app: HandsAppInfo) async -> Bool {
+        if Rig.pid != nil { return true }
         for i in 0..<16 {
             if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid_t(app.pid) { return true }
             if i % 6 == 0, let r = NSRunningApplication(processIdentifier: pid_t(app.pid)) {
@@ -105,6 +144,7 @@ final class LastFront: @unchecked Sendable {
         let pid = s.app.pid
         let missing = Did.gone, notFront = Did(text: "\(s.app.name) would not come to the front, nothing was sent", ok: false)
         switch c {
+        case .open where Rig.pid != nil, .quit where Rig.pid != nil, .closeTabs where Rig.pid != nil: return Did(text: "not possible in this browser", ok: false)      // a test never touches the real Mac
         case .open(let said):
             let n = Words.norm(said).joined(separator: " ")
             guard let name = apps[n] ?? apps.filter({ n.count > 2 && $0.key.hasPrefix(n) || n.hasPrefix($0.key + " ") }).min(by: { $0.key.count < $1.key.count })?.value else { return Did(text: "no app called \(said)", ok: false) }
@@ -116,6 +156,7 @@ final class LastFront: @unchecked Sendable {
             return Did(text: "quit \(a.localizedName ?? said)", ok: a.terminate())
         case .url(let u):
             guard let url = URL(string: u) ?? URL(string: u.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed) ?? "") else { return Did(text: "bad address", ok: false) }
+            if Rig.pid != nil { Rig.go(u); try? await Task.sleep(for: .seconds(1)); return Did(text: "opened it") }
             let browser = NSWorkspace.shared.urlForApplication(toOpen: url), ok = NSWorkspace.shared.open(url)
             for _ in 0..<40 where ok && NSWorkspace.shared.frontmostApplication?.bundleURL?.standardizedFileURL != browser?.standardizedFileURL { try? await Task.sleep(for: .milliseconds(50)) }
             return Did(text: "opened it", ok: ok)
@@ -142,12 +183,47 @@ final class LastFront: @unchecked Sendable {
             guard let r = NSAppleScript(source: script)?.executeAndReturnError(&err), err == nil else { return Did(text: "couldn't read the tabs: allow Swoop to control the browser in Privacy, Automation", ok: false) }
             return Did(text: "closed \(r.int32Value) tabs")
         case .press(let n):
+            guard let e = s[n], var f = await off({ $0.axFrame(pid: pid, ref: e.node.ref) }) ?? nil else { return missing }
+            if e.node.region != "menu", !inside(f, pid) { _ = await off { $0.reveal(pid: pid, ref: e.node.ref) }; try? await Task.sleep(for: .milliseconds(250)); if let g = await off({ $0.axFrame(pid: pid, ref: e.node.ref) }), let g { f = g } }
+            if e.node.region != "menu" { await aim(f, e.name) }
+            // the quiet way first. The same control again a moment later means it did nothing: now with a real click
+            let k = e.node.role + e.name, again = k == last.name && Date().timeIntervalSince(last.at) < 15
+            last = (k, again ? .distantPast : Date())
+            if !again, e.node.actions.contains("AXPress"), await off({ try $0.axPerform(pid: pid, ref: e.node.ref, action: "AXPress") }) == true { return Did(text: "pressed") }
+            guard await front(s.app) else { return notFront }
+            guard inside(f, pid) else { return Did(text: "that control is off the screen", ok: false) }
+            await click(f[0] + f[2] / 2, f[1] + f[3] / 2, "click", pid)
+            return Did(text: "clicked")
+        case .hover(let n), .double(let n), .right(let n):
             guard let e = s[n], let f = await off({ $0.axFrame(pid: pid, ref: e.node.ref) }) ?? nil else { return missing }
             await aim(f, e.name)
-            if e.node.actions.contains("AXPress"), await off({ try $0.axPerform(pid: pid, ref: e.node.ref, action: "AXPress") }) == true { return Did(text: "pressed") }
             guard await front(s.app) else { return notFront }
-            try? sys.pointer(x: f[0] + f[2] / 2, y: f[1] + f[3] / 2, kind: "click", restore: true)
-            return Did(text: "clicked")
+            let x = f[0] + f[2] / 2, y = f[1] + f[3] / 2
+            if case .hover = c {
+                if Rig.pid == nil { Input.move(x: x, y: y) }
+                try? await Task.sleep(for: .milliseconds(350)); return Did(text: "pointing at it")
+            }
+            if case .double = c { await click(x, y, "double", pid); return Did(text: "double-clicked") }
+            await click(x, y, "right", pid); return Did(text: "right-clicked")
+        case .point(let px, let py, let what):
+            guard let p = spot(px, py, pid) else { return Did(text: "no window", ok: false) }
+            await aim([p.x - 1, p.y - 1, 2, 2], what)
+            guard await front(s.app) else { return notFront }
+            await click(p.x, p.y, "click", pid)
+            return Did(text: "clicked there")
+        case .ring(let px, let py, let note):
+            guard let p = spot(px, py, pid) else { return Did(text: "no window", ok: false) }
+            onDraw?([p.x - 34, p.y - 22, 68, 44], note)
+            return Did(text: "circled it")
+        case .menu(let said):
+            guard let path = await off({ $0.menuPath(pid: pid, said) }) ?? nil else { return Did(text: "no menu item \(said.joined(separator: " > ")): use find, or look in another menu", ok: false) }
+            guard await front(s.app) else { return notFront }
+            return Did(text: "chose \(path.joined(separator: " > "))", ok: await off { try $0.menuPress(pid: pid, path: path) } == true)
+        case .find(let t):
+            var hits = await off { try $0.axFind(pid: pid, query: t, limit: 12) } ?? []
+            hits = hits.filter { $0.region == "menu" || $0.frame.count == 4 && $0.frame[2] > 0 && $0.frame[3] > 0 }
+            found = (pid, hits, Date())
+            return Did(text: hits.isEmpty ? "nothing here is called \(t)" : "found \(hits.count)", ok: true)
         case .type(let n, let t, let enter):
             guard let e = s[n], let f = await off({ $0.axFrame(pid: pid, ref: e.node.ref) }) ?? nil else { return missing }
             await aim(f, e.name)
@@ -174,6 +250,7 @@ final class LastFront: @unchecked Sendable {
             guard await front(s.app) else { return notFront }
             return Did(text: "pressed", ok: (try? sys.keys(combo: k)) != nil)
         case .scroll(let d, let n):
+            if Rig.pid != nil { for _ in 0..<n { try? sys.keys(combo: ["up": "pageup", "top": "home", "bottom": "end"][d] ?? "pagedown") }; try? await Task.sleep(for: .milliseconds(300)); return Did(text: "scrolled \(d)") }
             guard let f = (await off { try $0.windowFrames(pid: pid) } ?? []).first else { return Did(text: "no window to scroll", ok: false) }
             let far = d == "top" || d == "bottom", at = CGPoint(x: f[0] + f[2] / 2, y: f[1] + f[3] / 2), natural = UserDefaults.standard.object(forKey: "com.apple.swipescrolldirection") as? Bool ?? true
             let step = Int32(far ? 4000 : 28) * (natural ? -1 : 1)           // with natural scrolling on, macOS flips these events too

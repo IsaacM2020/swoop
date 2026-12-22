@@ -12,15 +12,24 @@ On every new word, Swoop asks the AI: *if they stopped right here, what would yo
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/timeline-dark.svg"><img src="docs/timeline-light.svg" alt="Notes opens 0.99 seconds before the sentence ends. The new note comes 1.03 seconds after it, and the words are typed at 1.68 seconds."></picture>
 
-<sub>Middle of three runs: a computer voice, the real speech model and the real AI, on a simulated Mac.</sub>
+<sub>Middle of three runs: a computer voice, the real speech model and the real AI, on a simulated Mac. Measured on v0.3.</sub>
 
 It reads the window as a short list of its buttons, not as a picture. That keeps it quick and cheap.
 
-## Scoreboard
+## What's new in v0.4
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/scoreboard-dark.svg"><img src="docs/scoreboard-light.svg" alt="Tasks right: v0.1 93%, v0.2 91%, v0.3 98%. Wait: 0.12, 0.22 and 0.26 seconds. Cost of 100 orders: 31.5, 0.9 and 0.7 cents."></picture>
+- **It sees what you see.** The AI gets the controls that are visible right now, and can search the rest of the page and the menus. Clicks land far more often.
+- **Long jobs.** "Compare these three countries and tell me which is the most crowded." It plans, takes notes across sites, and checks its answer before it tells you.
+- **Always listening.** Leave the mic on and say "Swoop, ...", or just give a clear order. Right after a request you can carry on without the name.
+- **Better hearing.** When two hearings of a sentence disagree, the AI gets both, plus what is on screen.
+- **A new look.** New logo, app icon and pointer.
 
-Every version sits the same 54 tasks. v0.3 gets more right for less money, and waits slightly longer. All results, and what the test can't tell you, are in [`bench/scoreboard`](bench/scoreboard): download `scoreboard.html` and open it.
+## How each version feels
+
+- **v0.1** Exciting but clumsy. It scrolled the wrong way and cost far too much.
+- **v0.2** Fast and nearly free. Good at one simple thing at a time, easily thrown by noise.
+- **v0.3** Calm and reliable for apps, tabs and typing. Still guessing on busy web pages.
+- **v0.4** Knows what you are looking at, and can go off and research for a minute or two. Always listening is new, and some websites still get it stuck.
 
 ## Install
 
@@ -34,11 +43,14 @@ app/make_app.sh
 open ~/Applications/Swoop.app
 ```
 
-1. Click the swallow in the menu bar, choose **Settings and API key**, paste your key, then quit and reopen Swoop.
+1. Click the S in the menu bar, choose **Settings and API key**, paste your key, then quit and reopen Swoop.
 2. Allow Accessibility and the microphone.
 3. Press **⌃⌥S** and talk. Drag the bar wherever you like.
+4. Want it always on? Menu bar S, then **Always listening**.
 
 To stop it, say "stop", press Esc twice, or move the mouse. The defaults are for [OpenRouter](https://openrouter.ai); any OpenAI-style server works.
+
+Optional: if FluidAudio's `parakeet-ultra` model is already in `~/Library/Application Support/FluidAudio/Models/`, Swoop also uses it to read each finished sentence a second time.
 
 ## Safety
 
@@ -46,6 +58,7 @@ To stop it, say "stop", press Esc twice, or move the mouse. The defaults are for
 - It never types passwords or card numbers.
 - These checks are plain code, so a web page can't talk its way past them. They go by button names, so an oddly named button can still slip through.
 - Your voice stays on your Mac. Your words, the front window's text and your app names go to the AI server you chose, and now and then a screenshot.
+- With Always listening on, a sentence that sounds like an order, or that comes within 20 seconds of a request, is sent with the window's title to Jev, a small decision model, to work out who it was for. This needs OpenRouter; with other servers only sentences with the name "Swoop" count. Everything else you say stays on your Mac.
 
 It controls a real computer and it is early. Watch it while it works.
 
@@ -57,8 +70,8 @@ It can't play games or follow a video, it struggles in apps that don't describe 
 
 ```
 app/check.sh                                 build
-cd app && swift test                         38 tests, no internet
-app/.build/debug/Swoop --eval out.json       the scoreboard's exam (needs SWOOP_API_KEY)
+cd app && swift test                         no internet needed
+app/.build/debug/Swoop --eval out.json       54 tasks on a pretend Mac (needs SWOOP_API_KEY)
 app/.build/debug/Swoop --do "open Notes"     your real Mac; says no to anything risky
 ```
 
@@ -66,6 +79,7 @@ app/.build/debug/Swoop --do "open Notes"     your real Mac; says no to anything 
 |---|---|
 | `prompt.txt` | What the AI is told |
 | `app/Sources/Swoop/Brain/Session.swift` | When to ask, act and stop |
+| `app/Sources/Swoop/Brain/Address.swift` | Always listening: was that for Swoop? |
 | `app/Sources/Swoop/Brain/Gate.swift` | What needs a yes |
 | `app/Sources/Swoop/Brain/Model.swift` | The AI server, the cost, your settings |
 | `app/Sources/Swoop/Eval.swift` | The exam |

@@ -8,8 +8,14 @@ import UniformTypeIdentifiers
 /// 2026-10-21), so this finds the window with CGWindowList and asks the system `screencapture` tool for just that window.
 /// The PNG goes to a private temp file that is read and deleted at once.
 public enum Capture {
+    /// Where that window is, in screen points.
+    static func bounds(pid: Int) -> CGRect? {
+        guard let n = windowNumber(pid: pid), let l = CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(n)) as? [[String: Any]], let b = l.first?[kCGWindowBounds as String] as? NSDictionary else { return nil }
+        return CGRect(dictionaryRepresentation: b)
+    }
+
     static func windowNumber(pid: Int) -> Int? {
-        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        guard let list = CGWindowListCopyWindowInfo([Rig.pid == nil ? .optionOnScreenOnly : .optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return nil
         }
         let mine = list.filter { ($0[kCGWindowOwnerPID as String] as? Int) == pid && ($0[kCGWindowLayer as String] as? Int) == 0 }

@@ -32,6 +32,9 @@ enum Words {
     }
     static func isNo(_ s: String) -> Bool { let w = norm(s); return w.count <= 4 && (["no", "nope", "dont", "nah"].contains(w.first ?? "")) && w.allSatisfy { ["no", "nope", "nah", "dont", "thanks", "send", "do", "it", "that"].contains($0) } }
 
+    /// "Carry on", said about a long job that was stopped.
+    static func resumes(_ s: String) -> Bool { let t = norm(s).filter { !["please", "okay", "ok", "yes", "now", "with", "that", "it", "yeah"].contains($0) }.joined(separator: " "); return ["carry on", "continue", "keep going", "go on", "resume", "keep working", "finish"].contains(t) }
+
     static let joins: Set<String> = ["and", "then"]
     /// How many parts of the request are already complete: every "and" or "then" closes one.
     static func parts(_ s: String) -> Int { var n = 0, last = false; for (i, w) in norm(s).enumerated() { let j = joins.contains(w); if j, !last, i > 1 { n += 1 }; last = j }; return n }
@@ -55,14 +58,14 @@ enum Words {
     static func once(_ c: Command, name: String) -> Bool {
         switch c {
         case .press: let n = norm(name); return !(n.count == 1 && n[0].count == 1) && Set(n).isDisjoint(with: ["next", "continue", "more", "skip", "load", "add", "increase", "decrease", "plus", "minus", "forward", "previous", "ok"])
-        case .url, .quit: return true
+        case .url, .quit, .menu, .double: return true
         case .keys(let k): return !["tab", "return", "enter", "up", "down", "left", "right", "escape", "esc", "space", "delete", "cmd+v"].contains(k.split(separator: "+").last.map(String.init) ?? k) && k != "cmd+v"
         case .type(_, _, let e): return e
         default: return false
         }
     }
 
-    /// Names the ears get wrong, one per line: heard = meant. His to edit (menu bar bird, "Teach it a word").
+    /// Names the ears get wrong, one per line: heard = meant. His to edit (menu bar S, "Teach it a word").
     static let file = Budget.folder.appendingPathComponent("words.txt")
     static let starter = "# heard = meant, one per line. Save the file and it works at once.\ncloud code = Claude Code\nclot code = Claude Code\nclaud code = Claude Code\ncloud core = Claude Code\ncloud app = Claude app\neye message = iMessage\ni message = iMessage\nclosest tab = close this tab\nopenx = open x.com\n"
     static func fixes() -> [(String, String)] {

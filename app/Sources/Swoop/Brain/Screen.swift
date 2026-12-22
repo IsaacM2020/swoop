@@ -32,25 +32,36 @@ struct Screen: Equatable {
     var more = 0
     var hidden = false
     var at = Date()
-    static let shown = 130
+    var title = "", url = "", menus: [String] = [], selected = "", found: [Int] = []
+    static let shown = 220
 
     subscript(_ n: Int) -> Element? { n >= 1 && n <= elements.count ? elements[n - 1] : nil }
 
     var text: String {
         if hidden { return "App: \(app.name). Private: its window is not read. You can still open other apps." }
         if elements.isEmpty { return "App: \(app.name)\n(no controls readable; use look, open or keys)" }
-        return "App: \(app.name)\n" + elements.map(\.line).joined(separator: "\n") + (more > 0 ? "\n(+\(more) more not shown)" : "")
+        var head = "App: \(app.name)"
+        if !title.isEmpty { head += "\nWindow: \(title.prefix(120))" }
+        if !url.isEmpty { head += "\nPage: \(url.prefix(200))" }
+        if !menus.isEmpty { head += "\nMenus: \(menus.joined(separator: ", "))" }
+        let seen = elements.filter { !found.contains($0.id) }, off = elements.filter { found.contains($0.id) }
+        var s = head + "\nOn screen now, in reading order:\n" + seen.map(\.line).joined(separator: "\n") + (more > 0 ? "\n(+\(more) more not shown)" : "")
+        if !off.isEmpty { s += "\nFound by your search, maybe not visible yet:\n" + off.map { $0.line + ($0.node.region == "menu" ? " (in the \($0.node.path.joined(separator: " > ")) menu)" : "") }.joined(separator: "\n") }
+        if !selected.isEmpty { s += "\nSelected text: \(selected.prefix(600))" }
+        return s
     }
     /// What is on it, to tell whether an action changed anything.
-    var print: Set<String> { Set(elements.map { "\($0.node.role)|\($0.name)|\($0.node.secure ? "" : $0.node.value)|\($0.node.selected)" } + [app.bundleId]) }
+    var print: Set<String> { Set(elements.map { "\($0.node.role)|\($0.name)|\($0.node.secure ? "" : $0.node.value)|\($0.node.selected)" } + [app.bundleId, url]) }
 
     static func build(_ app: HandsAppInfo, _ nodes: [SnapNode]) -> Screen {
         let quiet: Set = ["AXGroup", "AXToolbar", "AXList", "AXTable", "AXOutline", "AXSplitGroup", "AXScrollArea", "AXLayoutArea", "AXCell", "AXImage", "AXSplitter", "AXRadioGroup", "AXWindow"]
         var kept: [SnapNode] = []
-        for n in mergeRows(nodes) {
+        for n in mergeText(mergeRows(nodes)) {
             let nm = Element.name(n)
             if n.frame.count < 4 || n.frame[2] <= 0 || n.frame[3] <= 0 { continue }
             if quiet.contains(n.role), nm.isEmpty { continue }
+            if ["AXScrollBar", "AXValueIndicator"].contains(n.role) || n.role == "AXGroup" && nm == "tooltip" || n.role == "AXTabGroup" && nm.isEmpty { continue }
+            if n.role == "AXStaticText", !(nm + n.value).contains(where: { $0.isLetter || $0.isNumber }) { continue }
             if n.role == "AXStaticText", nm.isEmpty && n.value.isEmpty || (!nm.isEmpty && kept.last.map(Element.name) == nm) { continue }
             if n.role == "AXImage", nm.count < 3 || nm.lowercased().contains("favicon") { continue }
             kept.append(n)
@@ -59,11 +70,34 @@ struct Screen: Equatable {
         if kept.count > shown {
             let box: Set = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"]
             let late = kept.indices.dropFirst(shown).filter { box.contains(kept[$0].role) || kept[$0].focused }.prefix(10)
-            let total = kept.count
-            kept = Array(kept.prefix(shown - late.count)) + late.map { kept[$0] }
+            let total = kept.count, wanted = Set(late)
+            // plain text gives way first: a button he can name matters more than a paragraph
+            let press = kept.indices.filter { !["AXStaticText", "AXHeading"].contains(kept[$0].role) && !wanted.contains($0) }.prefix(shown - late.count - 60)
+            var keep = Set(press).union(wanted)
+            for i in kept.indices where keep.count < shown { keep.insert(i) }
+            kept = keep.sorted().map { kept[$0] }
             return Screen(app: app, elements: kept.enumerated().map { Element(id: $0.offset + 1, node: $0.element) }, more: total - kept.count)
         }
         return Screen(app: app, elements: kept.prefix(shown).enumerated().map { Element(id: $0.offset + 1, node: $0.element) }, more: max(0, kept.count - shown))
+    }
+
+    /// A link or button often has no name of its own: its words are text inside it. Show them as one control, not two.
+    private static func mergeText(_ nodes: [SnapNode]) -> [SnapNode] {
+        let holds: Set = ["AXLink", "AXButton", "AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXRadioButton", "AXCheckBox"], words: Set = ["AXStaticText", "AXHeading", "AXImage"]
+        var out = nodes, used = Set<Int>()
+        for (i, n) in nodes.enumerated() where holds.contains(n.role) && !used.contains(i) {
+            let own = Element.name(n)
+            var texts: [String] = [], j = i + 1
+            while j < nodes.count, nodes[j].depth > n.depth, nodes[j].region == n.region {
+                if words.contains(nodes[j].role) {
+                    let t = Element.name(nodes[j]).isEmpty ? nodes[j].value : Element.name(nodes[j])
+                    if own.isEmpty || own.contains(t) || t.isEmpty { used.insert(j); if !t.isEmpty, !texts.contains(t) { texts.append(t) } }
+                }
+                j += 1
+            }
+            if own.isEmpty, !texts.isEmpty { out[i].label = String(texts.joined(separator: " ").prefix(120)) }
+        }
+        return out.enumerated().filter { !used.contains($0.offset) }.map(\.element)
     }
 
     /// A table row arrives as row > cell > text: show it as one row named by the texts inside its box.

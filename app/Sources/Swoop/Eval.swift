@@ -1,6 +1,6 @@
 import Foundation
 
-/// The scoreboard's exam. The same file is dropped into every version of Swoop, so each one sits exactly the same paper:
+/// The exam: 54 tasks to run after a change, to see that nothing broke:
 /// spoken word by word at talking speed, to the real AI, on a pretend Mac that remembers its tabs, boxes and messages.
 @MainActor final class EvalMac: Hands {
     var apps = ["spotify": "Spotify", "notes": "Notes", "safari": "Safari", "calculator": "Calculator", "mail": "Mail", "claude": "Claude", "claude code": "Claude", "messages": "Messages", "finder": "Finder"]

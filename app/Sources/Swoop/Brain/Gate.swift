@@ -29,11 +29,14 @@ enum Gate {
             if e?.node.secure == true || secretFocus { return .never("I don't type passwords. That one is yours") }
             return hasCard(t) ? .never("I don't type card numbers. That one is yours") : .ok
         }
+        func label(_ name: String) -> Verdict { labels.first { name.lowercased().range(of: $0.0, options: .regularExpression) != nil }.map { .ask($0.1) } ?? .ok }
         switch c {
-        case .press:
-            let name = e?.name.lowercased() ?? ""
-            if let hit = labels.first(where: { name.range(of: $0.0, options: .regularExpression) != nil }) { return .ask(hit.1) }
-            return .ok
+        case .press, .double: return label(e?.name ?? "")
+        case .point(_, _, let what): return label(what)
+        case .menu(let p):
+            let last = p.last ?? ""
+            if last.range(of: #"(?i)^(quit|log out|shut down|restart|force quit|empty|move to (trash|bin)|erase|close (all|window|other))"#, options: .regularExpression) != nil { return .ask(last.lowercased()) }
+            return label(last)
         case .type(_, let t, let ret):
             let v = typed(t)
             return v == .ok && (ret || (t.contains("\n") && terminals.contains(app.bundleId))) ? enter() : v

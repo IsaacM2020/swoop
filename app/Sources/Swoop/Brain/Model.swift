@@ -1,21 +1,44 @@
 import Foundation
 
-struct Ask { var said: String; var done: [String]; var earlier: [String]; var screen: String; var image: Data?; var nudge = ""; var before = "" }
+struct Ask { var said: String; var done: [String]; var earlier: [String]; var screen: String; var image: Data?; var nudge = ""; var before = ""
+    var also: [String] = [], notes: [String] = [], plan = "", page = "", long = false }
+
+extension Ask {
+    var text: String {
+        // the screen first and the words last: the server remembers everything up to the first difference, and only the words changed
+        var text = screen + "\n\n"
+        if !earlier.isEmpty { text += "Earlier requests, oldest first:\n\(earlier.suffix(8).map { "- " + $0 }.joined(separator: "\n"))\n" }
+        if !before.isEmpty { text += "Said just before this, and nothing was done for it: \(before)\n" }
+        if !page.isEmpty { text += "Words of the pages you read:\n<<<\n\(page)\n>>>\n" }
+        if long { text += "Today is \(Date().formatted(.dateTime.weekday(.wide).day().month(.wide).year())). This is a long job. Think it through, work step by step, and keep going until it is really finished.\n" }
+        if !plan.isEmpty { text += "Your plan: \(plan)\n" }
+        if !notes.isEmpty { text += "Your notes:\n\(notes.map { "- " + $0 }.joined(separator: "\n"))\n" }
+        text += "Already done: \(done.isEmpty ? "nothing" : done.suffix(long ? 40 : 12).joined(separator: "; "))\n"
+        if !nudge.isEmpty { text += nudge + "\n" }
+        text += "Request: \(said)"
+        if !also.isEmpty { text += "\n(The microphone may be wrong. The same words also sounded like: \(also.joined(separator: " / ")))" }
+        return text
+    }
+}
 
 protocol Brain: Sendable {
     /// The answer, one command at a time, as each line arrives.
-    func answer(_ a: Ask, strong: Bool) -> AsyncThrowingStream<Command, Error>
+    func answer(_ a: Ask, _ level: Level) -> AsyncThrowingStream<Command, Error>
 }
+/// quick: no thinking, for ordinary orders. deep: the same AI, but it thinks first, for long jobs. strong: a bigger AI, when it is stuck.
+enum Level { case quick, deep, strong }
 
 enum BrainError: Error { case overBudget, http(Int, String), noKey }
 
 /// Any OpenAI-style server. Address, key and models come from Settings.
 final class CloudBrain: Brain, @unchecked Sendable {
-    let base: URL, fast: String, strong: String
+    private static let env = ProcessInfo.processInfo.environment
+    let base: URL, fast: String, deep: String, strong: String
     /// OpenRouter takes extra fields (which server, true price, thinking off). Other servers may refuse them.
     private let router: Bool
     private let key: String, system: String, budget: Budget
     let tally = Tally()
+    var odd: @Sendable (String) -> Void = { _ in }          // an answer with no command in it, for the log
     private let net: URLSession = {
         let c = URLSessionConfiguration.ephemeral
         c.timeoutIntervalForRequest = 15
@@ -30,7 +53,7 @@ final class CloudBrain: Brain, @unchecked Sendable {
         let c = Settings.read()
         guard let k = c["SWOOP_API_KEY"], !k.isEmpty else { throw BrainError.noKey }
         base = URL(string: c["SWOOP_BASE_URL"] ?? "") ?? URL(string: "https://openrouter.ai/api/v1/")!
-        fast = c["SWOOP_FAST_MODEL"] ?? "deepseek/deepseek-v4.1-flash-1214"; strong = c["SWOOP_STRONG_MODEL"] ?? "openai/gpt-6.1-terra"
+        fast = c["SWOOP_FAST_MODEL"] ?? "deepseek/deepseek-v4.1-flash-1214"; strong = c["SWOOP_STRONG_MODEL"] ?? "openai/gpt-6.1-terra"; deep = c["SWOOP_DEEP_MODEL"] ?? fast
         router = base.host?.hasSuffix("openrouter.ai") == true || c["SWOOP_ROUTER"] == "yes"
         key = k; self.budget = budget
         guard let u = Bundle.main.url(forResource: "prompt", withExtension: "txt") ?? Self.devPrompt, let s = try? String(contentsOf: u, encoding: .utf8) else { throw BrainError.http(0, "prompt.txt is missing") }
@@ -41,28 +64,37 @@ final class CloudBrain: Brain, @unchecked Sendable {
     /// Open the connection before the first word, so the first command doesn't pay for it.
     func warm() { var r = URLRequest(url: base); r.httpMethod = "HEAD"; net.dataTask(with: r).resume() }
 
-    func answer(_ a: Ask, strong hard: Bool) -> AsyncThrowingStream<Command, Error> {
-        AsyncThrowingStream { out in
+    /// One question to Jev: was that said to Swoop? nil when there is no answer.
+    func forMe(_ text: String, screen: String, last: String) async -> Double? {
+        guard budget.left, router else { return nil }          // a server without Jev: only sentences with the name count
+        let own = base.host?.hasSuffix("openrouter.ai") == true
+        var req = URLRequest(url: base.appendingPathComponent(own ? "systemone" : "jev/systemone"), timeoutInterval: 2.5)
+        req.httpMethod = "POST"; req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization"); req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: Address.body(text, screen: screen, last: last, model: own ? "typesafe/jev-1.13" : "jev-latest"))
+        guard let (d, _) = try? await net.data(for: req), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return nil }
+        budget.add((j["usage"] as? [String: Any])?["cost"] as? Double ?? 0.00002)
+        let to = (j["answers"] as? [String: Any])?["to"] as? [String: Any]
+        return (to?["probabilities"] as? [String: Double])?["swoop"]
+    }
+
+    func answer(_ a: Ask, _ level: Level) -> AsyncThrowingStream<Command, Error> {
+        let hard = level != .quick
+        let model = level == .strong ? strong : level == .deep ? deep : fast
+        let think: [String: Any] = hard ? ["effort": Self.env["SWOOP_EFFORT"] ?? "low"] : ["enabled": false]
+        let route: [String: Any] = model != fast ? ["sort": "latency"] : ["order": Self.servers, "max_price": ["prompt": 0.16, "completion": 0.7]]
+        return AsyncThrowingStream { out in
             let job = Task {
                 do {
                     guard budget.left else { throw BrainError.overBudget }
-                    let model = hard ? strong : fast
-                    // the screen first and the words last: the server remembers everything up to the first difference, and only the words changed
-                    var text = a.screen + "\n\n"
-                    if !a.earlier.isEmpty { text += "Earlier requests: \(a.earlier.suffix(4).joined(separator: " / "))\n" }
-                    if !a.before.isEmpty { text += "Said just before this, and nothing was done for it: \(a.before)\n" }
-                    text += "Already done: \(a.done.isEmpty ? "nothing" : a.done.suffix(12).joined(separator: "; "))\n"
-                    if !a.nudge.isEmpty { text += a.nudge + "\n" }
-                    text += "Request: \(a.said)"
+                    let text = a.text
                     var content: Any = text
                     if let img = a.image {
                         content = [["type": "text", "text": text], ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + img.base64EncodedString()]]]
                     }
-                    let route: [String: Any] = hard ? ["sort": "latency"] : ["order": Self.servers, "max_price": ["prompt": 0.16, "completion": 0.7]]
                     var body: [String: Any] = [
-                        "model": model, "stream": true, "max_tokens": 700, "temperature": 0, "stream_options": ["include_usage": true],
+                        "model": model, "stream": true, "max_tokens": hard ? 5000 : 700, "temperature": 0, "stream_options": ["include_usage": true],
                         "messages": [["role": "system", "content": system], ["role": "user", "content": content]]]
-                    if router { body["usage"] = ["include": true]; body["reasoning"] = hard ? ["effort": "low"] : ["enabled": false]; body["provider"] = route }
+                    if router { body["usage"] = ["include": true]; body["reasoning"] = think; body["provider"] = route }
                     // counted before it is sent and corrected after: a call dropped halfway still cost money
                     let guess = tally.guess(model, chars: text.count + system.count, image: a.image != nil), chars = text.count + system.count, race = Race()
                     let one: @Sendable (Data, Int) async throws -> Void = { [self] sent, me in
@@ -79,26 +111,29 @@ final class CloudBrain: Brain, @unchecked Sendable {
                             for try await l in bytes.lines { why += l; if why.count > 200 { break } }
                             throw BrainError.http(code, String(why.prefix(200)))
                         }
-                        var buf = "", ended = false
+                        var buf = "", ended = false, talking = false, raw = "", thought = "", got = 0, why = ""
                         func flush(_ last: Bool) {
                             while !ended, let nl = buf.firstIndex(of: "\n") {
                                 let line = String(buf[..<nl]); buf = String(buf[buf.index(after: nl)...])
-                                if let c = Command.parse(line) { out.yield(c); ended = c.ends }
+                                let all = Command.parseAll(line), plain = line.trimmingCharacters(in: .whitespaces)
+                                if all.isEmpty, talking, !plain.isEmpty { out.yield(.say("\n" + plain)); continue }       // an answer of several lines
+                                for c in all where !ended { got += 1; out.yield(c); ended = c.ends; if case .say = c { talking = true } else { talking = false } }
                             }
-                            if last, !ended, let c = Command.parse(buf) { out.yield(c) }
+                            if last { let all = Command.parseAll(buf); if all.isEmpty, talking, !buf.isEmpty { out.yield(.say("\n" + buf)) }; for c in all where !ended { got += 1; out.yield(c); ended = c.ends } }
                         }
                         for try await l in bytes.lines {
                             guard l.hasPrefix("data: "), let d = try? JSONSerialization.jsonObject(with: Data(l.dropFirst(6).utf8)) as? [String: Any] else { continue }
                             if let ch = (d["choices"] as? [[String: Any]])?.first, let t = (ch["delta"] as? [String: Any])?["content"] as? String, !t.isEmpty {
                                 guard race.mine(me) else { throw CancellationError() }          // the other server spoke first
-                                buf += t; flush(false)
+                                buf += t; raw += t; flush(false)
                             }
+                            if let ch = (d["choices"] as? [[String: Any]])?.first { if let r = (ch["delta"] as? [String: Any])?["reasoning"] as? String { thought += r }; if let f = ch["finish_reason"] as? String { why = f } }
                             if let u = d["usage"] as? [String: Any], let i = u["prompt_tokens"] as? Int {
                                 let real = u["cost"] as? Double ?? guess, c = (u["prompt_tokens_details"] as? [String: Any])?["cached_tokens"] as? Int ?? 0
                                 budget.add(real - guess); tally.finished(model, guess: guess, real: real, tokens: i, cached: c, chars: chars, server: d["provider"] as? String ?? "?")
                             }
                         }
-                        if race.mine(me) { flush(true) }
+                        if race.mine(me) { flush(true); if got == 0, !Task.isCancelled { odd("empty answer (\(why)). Said: \(raw.suffix(300)) Thought: \(thought.suffix(500))") } }
                     }
                     let first = try JSONSerialization.data(withJSONObject: body)
                     var other = body; other["provider"] = ["order": Array(Self.servers.reversed()), "max_price": ["prompt": 0.16, "completion": 0.7]] as [String: Any]
@@ -143,7 +178,7 @@ final class Budget: @unchecked Sendable {
     private let file: URL, lock = NSLock()
     private var days: [String: Double]
     let cap: Double
-    init(cap: Double = 1.0, file: URL = Budget.folder.appendingPathComponent("spend.json")) {
+    init(cap: Double = 1.0, file: URL = ProcessInfo.processInfo.environment["SWOOP_SPEND"].map { URL(fileURLWithPath: $0) } ?? Budget.folder.appendingPathComponent("spend.json")) {
         self.cap = cap; self.file = file
         try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         days = (try? JSONDecoder().decode([String: Double].self, from: Data(contentsOf: file))) ?? [:]

@@ -91,7 +91,9 @@ extension Bench {
             let ears = Ears(), t0 = Date()
             guard await ears.load(), let brain = try? CloudBrain(budget: Budget(), apps: Bench.apps) else { print("ears or key missing"); exit(1) }
             print(String(format: "ears loaded in %.1fs", Date().timeIntervalSince(t0)))
-            brain.warm()
+            brain.warm(); ears.loadSecond()
+            for _ in 0..<60 where !ears.both { try? await Task.sleep(for: .seconds(1)) }
+            print(String(format: "second ear after %.0fs", Date().timeIntervalSince(t0)))
             for f in files {
                 guard let wave = try? AudioIO.fileSamples(f) else { print("can't read \(f)"); continue }
                 let h = FakeHands("Report editor", "x", [("AXButton", "Undo"), ("AXButton", "Export"), ("AXPopUpButton", "Zoom"), ("AXTextArea", "Body"), ("AXButton", "New Note")])
@@ -103,7 +105,7 @@ extension Bench {
                     switch x {
                     case .started: s.wake()
                     case .partial(let t): n += 1; if first == nil { first = Date() }; s.hear(t, final: false)
-                    case .final(let t): final += t + " "; over = false; s.hear(t, final: true)
+                    case .final(let t, let also): final += t + (also.first.map { Words.norm($0) == Words.norm(t) ? " " : " {or: \($0)} " } ?? " "); over = false; s.hear(t, final: true, also: also)
                     } } }
                 let start = Date(), loud = Double(wave.lastIndex { abs($0) > 0.02 } ?? wave.count) / 16000
                 let all = wave + [Float](repeating: 0, count: 16000 * 2)
@@ -124,7 +126,7 @@ extension Bench {
         Task { @MainActor in
             print("accessibility \(AXIsProcessTrusted())")
             let h = MacHands()
-            for _ in 0..<4 { let t = Date(), s = await h.look(); print(String(format: "%d controls, %d characters, %.0f ms", s.elements.count, s.text.count, Date().timeIntervalSince(t) * 1000)) }
+            for k in 0..<3 { let t = Date(), s = await h.look(); print(String(format: "%d controls, %d characters, %.0f ms", s.elements.count, s.text.count, Date().timeIntervalSince(t) * 1000)); if ProcessInfo.processInfo.environment["SWOOP_SHOW"] != nil, k == 0 { print(s.text) } }
             print("\(h.apps.count) apps known"); exit(0)
         }
         RunLoop.main.run()
@@ -139,18 +141,25 @@ extension Bench {
         Task { @MainActor in
             guard let h = Optional(MacHands()), let b = try? CloudBrain(budget: Budget(), apps: Array(Set(h.apps.values))) else { print("no key"); exit(1) }
             b.warm()
-            let s = Session(brain: b, hands: h); h.showCursor = ProcessInfo.processInfo.environment["SWOOP_BIRD"] != nil; StreamCursor.shared.perch = { CGPoint(x: 900, y: 80) }
+            let s = Session(brain: b, hands: h); h.showCursor = ProcessInfo.processInfo.environment["SWOOP_POINTER"] != nil; StreamCursor.shared.perch = { CGPoint(x: 900, y: 80) }
             var over = false
-            s.log = { Log.line($0) }
+            s.log = { Log.line($0) }; b.odd = { Log.line($0) }
             s.onEvent = { e in switch e { case .done: over = true; case .problem(let p): print("PROBLEM \(p)"); over = true; case .confirm(let q): print("asked: \(q)"); s.answer(false); over = true; case .say(let t): print("says: \(t)"); default: break } }
             s.wake()
-            let w = text.split(separator: " ").map(String.init)
-            for i in 1...w.count { s.hear(w.prefix(i).joined(separator: " "), final: false); try? await Task.sleep(for: .milliseconds(330)) }
-            try? await Task.sleep(for: .milliseconds(450)); s.hear(text, final: true)
-            for _ in 0..<200 where !over { try? await Task.sleep(for: .milliseconds(100)) }
+            _ = await h.look(); try? await Task.sleep(for: .seconds(1)); s.spent = { b.tally.dollars }
+            // "a || b": one sentence after the other, each when the last is finished
+            let all = text.components(separatedBy: " || ")
+            for (k, t) in all.enumerated() {
+                over = false; print("SAY \(t)")
+                let w = t.split(separator: " ").map(String.init)
+                for i in 1...min(w.count, 14) { s.hear(w.prefix(i).joined(separator: " "), final: false); try? await Task.sleep(for: .milliseconds(200)) }
+                try? await Task.sleep(for: .milliseconds(450)); s.hear(t, final: true)
+                if k < all.count - 1 { for _ in 0..<300 where !over { try? await Task.sleep(for: .milliseconds(100)) }; try? await Task.sleep(for: .seconds(1)) }
+            }
+            for _ in 0..<(Int(ProcessInfo.processInfo.environment["SWOOP_WAIT"] ?? "") ?? 20) * 10 where !over { try? await Task.sleep(for: .milliseconds(100)) }
             try? await Task.sleep(for: .milliseconds(500))
             let v = await h.look()
-            print("front: \(v.app.name)"); if v.app.name == "Calculator" { print(v.elements.filter { $0.node.role == "AXStaticText" }.map(\.line).joined(separator: "\n")) }
+            print("END \(v.title) | \(v.url) | \(b.tally.line)"); print("front: \(v.app.name)"); if v.app.name == "Calculator" { print(v.elements.filter { $0.node.role == "AXStaticText" }.map(\.line).joined(separator: "\n")) }
             exit(0)
         }
         RunLoop.main.run()
@@ -195,7 +204,7 @@ extension Bench {
         Task { @MainActor in
             guard await AudioIO.askMic() else { print("no mic permission"); exit(1) }
             let ears = Ears(); guard await ears.load() else { exit(1) }
-            let count = Heard(); let top = Top(); ears.onFrame = { switch $0 { case .started: count.log("started"); case .partial(let t): count.log("partial \(Words.norm(t).count)"); case .final(let t): count.add(t); count.log("final \(Words.norm(t).count)") } }; ears.onLevel = { top.see($0) }
+            let count = Heard(); let top = Top(); ears.onFrame = { switch $0 { case .started: count.log("started"); case .partial(let t): count.log("partial \(Words.norm(t).count)"); case .final(let t, _): count.add(t); count.log("final \(Words.norm(t).count)") } }; ears.onLevel = { top.see($0) }
             func play() async { let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/afplay"); p.arguments = [file]; try? p.run(); while p.isRunning { try? await Task.sleep(for: .milliseconds(100)) }; try? await Task.sleep(for: .seconds(1)) }
             let plain = AudioIO(voiceProcessing: false); try? plain.start { ears.feed($0) }
             await play(); plain.stop(); print("plain mic: \(count.take()) words of the file taken as his, loudest \(top.take())")

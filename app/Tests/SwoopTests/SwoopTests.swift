@@ -5,7 +5,7 @@ import XCTest
 final class FakeBrain: Brain, @unchecked Sendable {
     var asks: [Ask] = [], delay = 0.05, reply: (Ask) -> [String]
     init(_ r: @escaping (Ask) -> [String]) { reply = r }
-    func answer(_ a: Ask, strong: Bool) -> AsyncThrowingStream<Command, Error> {
+    func answer(_ a: Ask, _ level: Level) -> AsyncThrowingStream<Command, Error> {
         asks.append(a)
         let l = reply(a).compactMap(Command.parse), d = delay
         return AsyncThrowingStream { o in Task { try? await Task.sleep(for: .seconds(d)); l.forEach { o.yield($0) }; o.finish() } }
@@ -166,8 +166,8 @@ final class FakeBrain: Brain, @unchecked Sendable {
         XCTAssertEqual(Words.fix("Open Cloud code", f), "Open Claude Code"); XCTAssertEqual(Words.fix("OpenX", f), "open x.com"); XCTAssertEqual(Words.fix("cloud coder", f), "cloud coder")
     }
     func testTheMessageBoxIsNeverPushedOut() {
-        let n = FakeHands.make((0..<200).map { ("AXButton", "b\($0)") } + [("AXTextArea", "Message")]).map(\.node), s = Screen.build(.init(bundleId: "x", pid: 1, name: "x"), n)
-        XCTAssertEqual(s.elements.count, Screen.shown); XCTAssertEqual(s.elements.last?.name, "Message"); XCTAssertEqual(s[Screen.shown]?.name, "Message"); XCTAssertEqual(s.more, 71)
+        let n = FakeHands.make((0..<300).map { ("AXButton", "b\($0)") } + [("AXTextArea", "Message")]).map(\.node), s = Screen.build(.init(bundleId: "x", pid: 1, name: "x"), n)
+        XCTAssertEqual(s.elements.count, Screen.shown); XCTAssertEqual(s.elements.last?.name, "Message"); XCTAssertEqual(s[Screen.shown]?.name, "Message"); XCTAssertEqual(s.more, 81)
     }
 
     // The second session on 22 Dec
@@ -248,5 +248,37 @@ final class FakeBrain: Brain, @unchecked Sendable {
         e.reset(); _ = e.feed(tone(0.02, 1.2)); e.reset()
         XCTAssertTrue(e.feed(tone(0.02, 2)).isEmpty, "the same loudness as the video is the video")
         XCTAssertFalse(e.feed(tone(0.06, 0.4)).isEmpty, "clearly louder is him")
+    }
+}
+
+/// v0.4: what his second long session showed.
+final class HearingTests: XCTestCase {
+    func testGluedCommands() {
+        XCTAssertEqual(Command.parseAll("lookmore"), [.look, .more]); XCTAssertEqual(Command.parseAll("readtask"), [.read, .task]); XCTAssertEqual(Command.parseAll("press 27more"), [.press(27), .more])
+        XCTAssertEqual(Command.parseAll("say one more"), [.say("one more")]); XCTAssertEqual(Command.parseAll("type 3 undone"), [.type(3, "undone", enter: false)]); XCTAssertEqual(Command.parseAll("more"), [.more]); XCTAssertEqual(Command.parseAll("write nevermore"), [.write("nevermore")])
+    }
+    func testNewCommands() {
+        XCTAssertEqual(Command.parse("point 500 120 Send"), .point(500, 120, "Send")); XCTAssertNil(Command.parse("point 1200 3 x")); XCTAssertEqual(Command.parse("menu File > Export"), .menu(["File", "Export"]))
+        let a = HandsAppInfo(bundleId: "x", pid: 1, name: "X")
+        XCTAssertEqual(Gate.check(.point(1, 1, "Send button"), on: nil, app: a), .ask("send a message")); XCTAssertNotEqual(Gate.check(.menu(["Finder", "Empty Trash"]), on: nil, app: a), .ok); XCTAssertEqual(Gate.check(.menu(["View", "Zoom In"]), on: nil, app: a), .ok)
+    }
+    func testWhoIsItFor() {
+        let c = { (t: String, s: Double) in Address.check(t, since: s) }
+        XCTAssertEqual(c("Hey Swoop, open Notes", 999), .yes("open Notes")); XCTAssertEqual(c("open Notes, Swoop.", 999), .yes("open Notes")); XCTAssertEqual(c("Swoop", 999), .yes(""))
+        XCTAssertEqual(c("I had soup for lunch", 999), .no); XCTAssertEqual(c("yeah I'll come down in five minutes", 999), .no); XCTAssertEqual(c("Close this tab", 999), .maybe("Close this tab"))
+        XCTAssertEqual(c("the one below", 5), .maybe("the one below")); XCTAssertEqual(c("the one below", 60), .no)
+        XCTAssertEqual(Address.check("stop", since: 60, busy: true), .yes("stop")); XCTAssertEqual(Address.check("yes", since: 60, asked: true), .yes("yes"))
+    }
+    @MainActor func testBothHearingsReachTheBrain() async {
+        let h = FakeHands("Safari", "s", [("AXButton", "Go")]), b = FakeBrain { _ in ["done"] }, s = Session(brain: b, hands: h)
+        s.hear("open the speech to text part", final: false); s.hear("open the speech detects part", final: true, also: ["open this peach to text part"]); try? await Task.sleep(for: .seconds(0.5))
+        XCTAssertTrue(b.asks.last?.also.contains("open this peach to text part") == true); XCTAssertTrue(b.asks.last?.also.contains("open the speech to text part") == true)
+    }
+    @MainActor func testLongJobIsCheckedBeforeHeHears() async {
+        let h = FakeHands("Safari", "s", [("AXButton", "Go")]); var said: [String] = []
+        let b = FakeBrain { a in !a.long ? ["task"] : a.nudge.contains("Check it hard") ? ["say The right answer", "done"] : ["say A first answer", "done"] }, s = Session(brain: b, hands: h)
+        s.onEvent = { if case .say(let t) = $0 { said.append(t) } }
+        s.hear("compare these three laptops for me", final: true); try? await Task.sleep(for: .seconds(1.5))
+        XCTAssertEqual(said, ["The right answer"]); XCTAssertFalse(s.busy)
     }
 }

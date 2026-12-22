@@ -10,6 +10,12 @@ struct Did: Equatable { var text: String; var ok = true; var image: Data? = nil;
     func reflex(_ m: Reflex.Move) async -> Did
     func picture(_ s: Screen) async -> Data?
     func clearDrawings()
+    func read(_ s: Screen) async -> String                          // every word of the page
+    func under(_ x: Int, _ y: Int, _ s: Screen) async -> String     // the name of what is at a point of the picture
+}
+extension Hands {
+    func read(_ s: Screen) async -> String { "" }
+    func under(_ x: Int, _ y: Int, _ s: Screen) async -> String { "" }
 }
 
 /// The heart of Swoop. Words come in while he talks; commands go out as early as they are safe.
@@ -48,7 +54,11 @@ struct Did: Equatable { var text: String; var ok = true; var image: Data? = nil;
     private var question: CheckedContinuation<Bool, Never>?
     private(set) var ended = Date()           // when the last sentence ended: speed is measured from here
     private(set) var firstAction: Double?
-    static let maxRounds = 14, stuckAfter = 3
+    static let maxRounds = 14, longRounds = 90, stuckAfter = 3, longCost = 0.25
+    var hold = false                          // nobody knows yet whether this sentence is for Swoop: think, but do nothing
+    var spent: () -> Double = { 0 }
+    private var plan = "", notes: [String] = [], long = false, heardAs: [String] = []
+    private var left: (goal: String, done: [String], notes: [String], plan: String, at: Date)?     // a long job that was stopped: "carry on" picks it up
 
     init(brain: Brain, hands: Hands) { self.brain = brain; self.hands = hands }
 
@@ -57,7 +67,21 @@ struct Did: Equatable { var text: String; var ok = true; var image: Data? = nil;
     /// He started making sound: read the screen now, so it is ready when the words are.
     func wake() { Task { await refresh(maxAge: 0.3) } }
 
-    func hear(_ text: String, final: Bool) {
+    /// `also`: other ways the same sound was heard.
+    func hear(_ text: String, final: Bool, also: [String] = []) {
+        if !final { if let l = heardAs.last, Words.fits(l, text) { heardAs.removeLast() }; heardAs.append(text) }
+        else {
+            // every hearing about as long as the final one is worth a look; the beginnings of it are not
+            let n = Words.norm(text), all = also + heardAs.reversed().filter { Words.norm($0).count >= max(1, n.count - 1) }
+            var seen: Set = [n.joined(separator: " ")]
+            heardAs = all.filter { seen.insert(Words.norm($0).joined(separator: " ")).inserted }.prefix(3).map { $0 }
+            differs = also.contains { Words.norm($0) != n }
+        }
+        defer { if final, !busy { heardAs = [] } }
+        take(text, final: final)
+    }
+    private var differs = false               // the two ears did not agree on the sentence
+    private func take(_ text: String, final: Bool) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines), n = Words.norm(t).joined(separator: " ")
         guard !n.isEmpty else { return }
         if Words.isStop(t, busy: busy || question != nil) { if busy || question != nil || final { halt("Stopped") }; return }
@@ -74,7 +98,7 @@ struct Did: Equatable { var text: String; var ok = true; var image: Data? = nil;
     }
 
     private func partial() {
-        if let c = Reflex.early(words, apps: hands.apps), !ran.contains(key(c, nil)) {
+        if !hold, let c = Reflex.early(words, apps: hands.apps), !ran.contains(key(c, nil)) {
             let s = screen ?? Screen(app: .init(bundleId: "", pid: 0, name: ""))
             ran.insert(key(c, nil))
             main = chain { await self.act(c, s, early: true); await self.refresh(maxAge: 0) }
@@ -110,6 +134,13 @@ struct Did: Equatable { var text: String; var ok = true; var image: Data? = nil;
     private func finish(_ sentence: String) {
         trailing?.cancel()
         ended = Date(); firstAction = nil; guesses = 0
+        if !busy, let l = left, Date().timeIntervalSince(l.at) < 900, Words.resumes(sentence) {
+            dropAll(); left = nil; busy = true; loose = nil; base = l.goal; done = l.done; notes = l.notes; plan = l.plan; long = true
+            let e = epoch
+            log?("carrying on with: \(l.goal)"); emit(.doing("Carrying on"))
+            main = chain { await self.work(l.goal, first: nil, e) }
+            return
+        }
         if base.isEmpty, ran.isEmpty, let m = Reflex.match(sentence, apps: hands.apps) {
             dropAll()
             busy = true; loose = nil
@@ -135,7 +166,7 @@ struct Did: Equatable { var text: String; var ok = true; var image: Data? = nil;
         if steer { epoch += 1; main?.cancel(); dropAll() }
         busy = true; base = words
         let said = words, e = epoch
-        let use = ready.flatMap { !steer && Words.norm($0.said) == Words.norm(said) && $0.failed == nil ? $0 : nil }
+        let use = ready.flatMap { !steer && !differs && Words.norm($0.said) == Words.norm(said) && $0.failed == nil ? $0 : nil }
         if use == nil { drop(&ready) }
         dropOld()
         ready = nil
@@ -145,7 +176,8 @@ struct Did: Equatable { var text: String; var ok = true; var image: Data? = nil;
     // MARK: the loop
 
     private func work(_ said: String, first: Job?, _ e: Int) async {
-        var round = 0, dull = 0, looks = 0, strong = false, checked = false, image: Data?, nudge = "", job = first
+        var round = 0, dull = 0, looks = 0, strong = false, checked = false, image: Data?, nudge = "", page = "", job = first
+        let began = spent(); var draft = "", checks = 0, last = false, rethink = 12, shelf: [(at: String, text: String)] = []; var duds = Set<String>()                 // presses that changed nothing
         var past = Set<String>(), refused = 0                      // what earlier rounds of this request already did
         let again = Words.repeats(said)
         if let j = first { log?(String(format: "ready plan used, started %.2fs before he stopped", ended.timeIntervalSince(j.born))) }
@@ -153,18 +185,33 @@ struct Did: Equatable { var text: String; var ok = true; var image: Data? = nil;
             let s: Screen
             if let j = job { s = j.screen } else { s = await refresh(maxAge: round == 0 ? 0.8 : 0) }
             guard e == epoch else { return }
-            let j = job ?? launch(said, s, released: true, strong: strong, image: image, nudge: nudge)
-            job = nil; image = nil; nudge = ""
+            // after 26 steps, two rethinks have not been enough: the bigger AI does the rest
+            let j = job ?? launch(said, s, released: true, level: strong || long && round >= 26 ? .strong : long ? .deep : .quick, image: image, nudge: nudge, page: page)
+            job = nil; image = nil; nudge = ""; page = long ? shelf.map { "[\($0.at)]\n\($0.text.prefix(12000))" }.joined(separator: "\n\n") : ""; strong = false
             j.released = true; j.poke()
             let before = s.print
-            var end: Command?, failed = false, acts = 0, looked = false, shown = 0, scrolled = 0, replan = false, repeated = "", mine = Set<String>()
+            var end: Command?, failed = false, acts = 0, looked = false, shown = 0, scrolled = 0, replan = false, repeated = "", mine = Set<String>(), went = false, reads = false
             while let c = await next(j) {
                 guard e == epoch else { drop(j); return }
                 if c.ends { end = c; break }
                 switch c {
-                case .say(let t): emit(.say(t)); done.append("said: \(t)"); acted()
+                case .say(let t):
+                    let line = t.hasPrefix("\n") ? draft + t : t
+                    draft = line
+                    if !long { emit(.say(line)); if line == t { done.append("said: \(t)") } else { done[done.count - 1] = "said: \(line)" }; acted() }
                 case .ask(let t): emit(.ask(t)); earlier.append("you asked: \(t)"); drop(j); pause(); return
                 case .look: looked = true
+                case .plan(let t): plan = t; long = true; log?("plan: \(t)")
+                case .note(let t): if !notes.contains(t) { notes.append(String(t.prefix(1500))) }; if notes.count > 40 { notes.removeFirst() }; log?("note: \(t.prefix(120))")
+                case .read:
+                    if went { screen = await settle(loading: true); guard e == epoch else { drop(j); return } }          // the new page first, not the one before
+                    reads = true; page = await hands.read(j.screen); done.append("read the page \(j.screen.title.prefix(40))"); acted()
+                    guard e == epoch else { drop(j); return }
+                    if page.isEmpty { page = "(this page has no readable text: use look)" }
+                    // the last few pages stay at hand in a long job, so it need not go back for something it has read
+                    let at = j.screen.url.isEmpty ? j.screen.title : j.screen.url
+                    if !page.hasPrefix("(") { shelf.removeAll { $0.at == at }; shelf.append((at, page)); if shelf.count > 4 { shelf.removeFirst() } }
+                    if long { page = shelf.map { "[\($0.at)]\n\($0.text.prefix(12000))" }.joined(separator: "\n\n") }
                 default:
                     // planned before he finished: what already ran while he talked is not done twice
                     if ran.remove(key(c, j.screen)) != nil { past.insert(key(c, j.screen)); continue }
@@ -175,13 +222,14 @@ struct Did: Equatable { var text: String; var ok = true; var image: Data? = nil;
                     }
                     // the same button, key or page again in a later round is a loop, unless he asked for more than one
                     let k = key(c, j.screen)
-                    if !again, Words.once(c, name: element(c, j.screen)?.name ?? ""), past.contains(k) { repeated = describe(c, j.screen); break }
+                    if !again, Words.once(c, name: element(c, j.screen)?.name ?? ""), past.contains(k), duds.remove(k) == nil { repeated = describe(c, j.screen); break }
                     // "close this" is one close, however many times the plan says it
                     if case .keys(let x) = c, Gate.normKeys(x) == "cmd+w", mine.contains(k), !Words.many(said) { log?("one close is enough"); continue }
                     mine.insert(k)
                     acts += 1
-                    if case .draw = c { shown += 1 }
+                    switch c { case .draw, .ring: shown += 1; default: break }
                     if case .scroll = c { scrolled += 1 }
+                    switch c { case .open, .url: went = true; case .find: looked = true; default: break }
                     guard let ok = await act(c, moved ? now : j.screen, early: false) else { drop(j); return }
                     if !ok { failed = true }
                 }
@@ -189,46 +237,72 @@ struct Did: Equatable { var text: String; var ok = true; var image: Data? = nil;
             }
             drop(j)
             guard e == epoch else { return }
+            if j.all.isEmpty, j.failed == nil { round += 1; dull += 1; if dull > 5 { giveUp("I didn't get an answer I could use"); return }; nudge = "Your last answer held no command. Answer with commands, one per line."; continue }
             if let err = j.failed, end == nil, acts == 0 {
                 if round == 0, dull == 0, !(err is BrainError) { dull += 1; continue }     // one retry for a dropped connection
                 fail(err); return
             }
-            if shown > 0, shown == acts, !failed, !looked { close(said, done); return }
+            if end == .ignore { log?("not for me"); if acts == 0, done.isEmpty { reset(); emit(.done) } else { close(said, done) }; return }
+            // a long job is checked by the bigger AI before he hears the result
+            if long, end == .done, !failed, !looked, !reads {
+                if checks < 3, acts > 0 || checks == 0 {
+                    checks += 1; round += 1; strong = true; checked = true
+                    nudge = "Nobody has seen this yet. \(draft.isEmpty ? "" : "Your draft answer: \(draft)\n")Check it hard before it goes out. Is every part of the request done? Does every fact come from your notes or this screen? Does anything clash: a list that should be sorted but is not, a bigger number noted elsewhere, a part left out, an estimate given as fact? If all is right: done. If only the wording is wrong: say the better answer, then done. If the work is wrong or unfinished: say nothing, write a note of what is wrong and do what is missing now, then more."
+                    emit(.doing("Checking it")); log?("checking the result")
+                    if acts > 0 { _ = await settle() }
+                    continue
+                }
+                finishLong(draft); close(said, done); return
+            }
+            if end == .task, !long { long = true; log?("long job"); emit(.doing("Working on it")) }
+            if shown > 0, shown == acts, !failed, !looked, !long { close(said, done); return }
             past.formUnion(mine)
             if !repeated.isEmpty {
                 refused += 1; round += 1
                 log?("not again: \(repeated)")
-                if refused > 1 { close(said, done); return }
+                if refused > (long ? 8 : 1) { if long { finishLong(draft) }; close(said, done); return }
                 nudge = "You already did this and it ran: \(repeated). Do not do it again. If a part of the request is still missing, do it another way. If not: done"
                 continue
             }
-            if scrolled > 0, scrolled == acts, !failed, !looked, !Words.hunting(said), Words.scrolls(said) { close(said, done); return }
-            if replan { round += 1; if round < Self.maxRounds { continue } }
+            if scrolled > 0, scrolled == acts, !failed, !looked, !long, !Words.hunting(said), Words.scrolls(said) { close(said, done); return }
+            if replan { round += 1; if round < Self.longRounds { continue } }
             if end == .done, acts == 0, !checked, !done.isEmpty, done.allSatisfy({ !$0.hasPrefix("said") }), !looked {
                 checked = true; round += 1
                 nudge = "Check: only what is under Already done has happened. Is any part of the request still missing? If so do it now. If nothing is missing: done"
                 continue
             }
-            if end == .done && !failed && !looked || (end == .wait && acts == 0 && !looked) { close(said, done); return }
+            if end == .done && !failed && !looked && !reads || (end == .wait && acts == 0 && !looked && !reads && !long) { close(said, done); return }
             round += 1
-            if round >= Self.maxRounds { giveUp("That took too many steps, so I stopped"); return }
-            let after = await settle()
+            // more steps than a quick order needs: from here on it thinks before each one
+            if round >= 5, !long { long = true; log?("this is a long one"); emit(.doing("Working on it")) }
+            if round >= Self.longRounds { giveUp("I did \(Self.longRounds) steps and it still isn't finished. Say carry on if you want more"); return }
+            if spent() - began > Self.longCost { giveUp(String(format: "That has cost %.0f¢ so far, so I stopped. Say carry on to keep going", (spent() - began) * 100)); return }
+            // going round in circles, or simply long: the bigger AI takes one look at the whole job and sets the course again
+            if long, round >= rethink {
+                rethink = round + 14; strong = true; image = await hands.picture(s); log?("stepping back")
+                nudge = "\(round) steps so far. Step back: what is really known from the notes, what is missing, and why has it not worked? If the last steps repeat each other, that way is a dead end: write a new plan with a different way, and do its first step. If there is enough for a good answer, give it, and say plainly what could not be found."
+            }
+            if reads && acts == 0 { continue }                             // nothing moved: read, then think
+            let after = await settle(loading: went || end == .wait)
             guard e == epoch else { return }
-            if looked { looks += 1; if looks == 1 { image = await hands.picture(after) } }
-            if looks > 2 { giveUp("I couldn't work that one out. Try saying it another way"); return }
-            if looks == 2, looked { nudge = "You have seen the screenshot. Act now, or ask one question." }
+            if j.all.contains(.look) { looks += 1; if long || looks == 1 { image = await hands.picture(after) } } else { looks = 0 }
+            if looks > (long ? 5 : 2) { giveUp("I couldn't work that one out. Try saying it another way"); return }
+            if looks >= 2, looked, !long { nudge = "You have seen the screenshot. Act now, or ask one question." }
             if after.print == before && !looked || failed {
                 dull += 1
-                nudge = failed ? "The last command did not work: \(done.last ?? ""). Do that part again from this new list." : "Nothing on screen changed after that. Try another way."
-                if dull >= Self.stuckAfter * 2 { giveUp("I got stuck, so I stopped"); return }
-                if dull >= Self.stuckAfter, !strong { strong = true; image = await hands.picture(after); emit(.doing("Thinking harder")) }
+                if !failed { duds.formUnion(mine) }
+                nudge = failed ? "The last command did not work: \(done.last ?? ""). Do that part again from this new list." : "Nothing on screen changed after that. The same press once more is a real mouse click; or hover, find, look, or try another way."
+                if dull >= Self.stuckAfter * (long && !plan.isEmpty ? 3 : 2) { if long, !notes.isEmpty, !last { last = true; dull = 0; strong = true; nudge = "This is going nowhere, so stop trying. Do not press or open anything more. From your notes and the pages above: say the best answer you can give, name plainly what you could not find, then done."; continue }; giveUp("I got stuck, so I stopped"); return }
+                if dull % Self.stuckAfter == 0 { long = true; strong = true; image = await hands.picture(after); emit(.doing("Thinking harder")) }
             } else { dull = max(0, dull - 1) }
         }
     }
 
+    private func finishLong(_ draft: String) { if !draft.isEmpty { emit(.say(draft)); done.append("said: \(draft)"); log?("answer: \(draft)") } }
+
     /// A guess came back while he is still talking: is its first command already certain?
     private func early(_ j: Job) {
-        guard talking, !busy, question == nil, Words.fits(j.said, words), let c = j.all.first(where: { ran.contains(key($0, j.screen)) == false }) else { return }
+        guard !hold, talking, !busy, question == nil, Words.fits(j.said, words), let c = j.all.first(where: { ran.contains(key($0, j.screen)) == false }) else { return }
         switch c {
         case .open, .press, .scroll: break                       // typing, sending and answering wait for the end of the sentence
         case .url(let u): if u.contains("?") { return }          // a search is still growing
@@ -248,6 +322,7 @@ struct Did: Equatable { var text: String; var ok = true; var image: Data? = nil;
         let e = epoch, what = describe(c, s)
         let secret = { if case .write = c { return s.elements.contains { $0.node.focused && $0.node.secure } }; return false }()
         var verdict = Gate.check(c, on: element(c, s), app: s.app, secretFocus: secret)
+        if verdict == .ok, case .point(let x, let y, _) = c { let real = await hands.under(x, y, s); guard e == epoch else { return nil }; if !real.isEmpty { verdict = Gate.check(.point(x, y, real), on: nil, app: s.app) } }
         if verdict == .ok, case .press = c, Gate.posts(element(c, s), s) { verdict = .ask("post this reply") }
         switch verdict {
         case .never(let why): giveUp(why); return nil
@@ -272,7 +347,7 @@ struct Did: Equatable { var text: String; var ok = true; var image: Data? = nil;
         switch c { case .open, .url, .quit: await refresh(maxAge: 0); default: break }      // another app is in front now
         guard e == epoch else { return nil }
         var told = d.ok ? "ok" : d.text
-        if case .closeTabs = c { told = d.text }
+        switch c { case .closeTabs, .find, .menu: told = d.text; default: break }
         done.append("\(what) -> \(told)")
         log?("\(early ? "early " : "")\(what) -> \(d.text)")
         return d.ok
@@ -280,9 +355,15 @@ struct Did: Equatable { var text: String; var ok = true; var image: Data? = nil;
 
     private func acted() { if firstAction == nil { firstAction = Date().timeIntervalSince(ended) } }
 
-    /// Wait for the screen to stop changing: two reads the same, 1.6 s at most.
-    private func settle() async -> Screen {
+    /// Wait for the screen to stop changing: two reads the same, 1.6 s at most. A page that is still loading gets up to 6.
+    private func settle(loading: Bool = false) async -> Screen {
         var last = await refresh(maxAge: 0)
+        let end = Date().addingTimeInterval(6)
+        while loading, last.elements.count < 14, Date() < end {
+            try? await Task.sleep(for: .milliseconds(250))
+            let n = last.elements.count; last = await refresh(maxAge: 0)
+            if last.elements.count == n, n > 3, last.url.isEmpty { break }          // an app that simply has few controls
+        }
         for _ in 0..<8 {
             try? await Task.sleep(for: .milliseconds(120))
             let s = await refresh(maxAge: 0)
@@ -294,10 +375,10 @@ struct Did: Equatable { var text: String; var ok = true; var image: Data? = nil;
 
     // MARK: calls
 
-    private func launch(_ said: String, _ s: Screen, released: Bool, strong: Bool = false, image: Data? = nil, nudge: String = "") -> Job {
+    private func launch(_ said: String, _ s: Screen, released: Bool, level: Level = .quick, image: Data? = nil, nudge: String = "", page: String = "") -> Job {
         nextId += 1
         let j = Job(id: nextId, said: said, screen: s, released: released)
-        let stream = brain.answer(Ask(said: said, done: done, earlier: earlier, screen: s.text, image: image, nudge: nudge, before: before), strong: strong)
+        let stream = brain.answer(Ask(said: said, done: done, earlier: earlier, screen: s.text, image: image, nudge: nudge, before: before, also: released ? heardAs : [], notes: notes, plan: plan, page: page, long: long), level)
         j.task = Task { @MainActor in
             do { for try await c in stream { j.held.append(c); j.all.append(c); j.poke(); if !j.released, !Task.isCancelled { self.early(j) } } } catch { j.failed = error }
             if !Task.isCancelled { self.log?("plan \(j.released ? "full" : "guess") \"\(said)\" did=\(self.done.count) app=\(s.app.name): \(j.all.map { "\($0)" }.joined(separator: " | "))\(j.failed.map { " FAILED \($0)" } ?? "")") }
@@ -338,27 +419,39 @@ struct Did: Equatable { var text: String; var ok = true; var image: Data? = nil;
 
     func halt(_ why: String) {
         let was = busy || question != nil || !ran.isEmpty
+        keep()
         if was, !base.isEmpty || !words.isEmpty { earlier.append("\(base.isEmpty ? words : base) -> they stopped it") }
         reset()
         hands.clearDrawings()
         emit(.stopped(was ? why : "Listening"))
     }
 
+    private func keep() { if long, busy, !base.isEmpty { left = (base, done, notes, plan, Date()) } }
+    /// For the listener that is always on: what Swoop did last, in words.
+    var lastDone: String { earlier.last.map { "Swoop's last job: \($0)" } ?? "" }
+    var asking: Bool { question != nil }
+    var place: String { screen.map { "\($0.app.name)\($0.title.isEmpty ? "" : ", \($0.title.prefix(80))")" } ?? "" }
+    /// The words so far were not for Swoop: forget them.
+    func forget() { guard !busy else { return }; reset() }
+
     private func reset() {
+        plan = ""; notes = []; long = false; heardAs = []; differs = false
         epoch += 1
         trailing?.cancel(); main?.cancel(); dropAll(); answer(false)
         main = nil; busy = false; base = ""; words = ""; talking = false; done = []; ran = []; lastLaunch = .distantPast; guess = ""; loose = nil; before = ""; guesses = 0
     }
-    private func pause() { busy = false; main = nil; base = ""; ran = []; done = []; guess = ""; before = "" }
+    private func pause() { keep(); plan = ""; notes = []; long = false; heardAs = []; busy = false; main = nil; base = ""; ran = []; done = []; guess = ""; before = "" }
     private func close(_ said: String, _ what: [String]) {
-        earlier.append("\"\(said)\" -> \(what.suffix(5).joined(separator: "; "))")
-        if earlier.count > 6 { earlier.removeFirst(earlier.count - 6) }
+        let at = screen.map { " [then in front: \($0.app.name)\($0.title.isEmpty ? "" : ", \($0.title.prefix(50))")]" } ?? ""
+        earlier.append("\"\(said)\" -> \(what.isEmpty ? "nothing done" : what.suffix(5).joined(separator: "; "))\(at)")
+        if earlier.count > 10 { earlier.removeFirst(earlier.count - 10) }
+        plan = ""; notes = []; long = false; heardAs = []
         log?(String(format: "done. first action %.2fs after he stopped, all %.2fs", firstAction ?? 0, Date().timeIntervalSince(ended)))
         loose = what.isEmpty ? ((before.isEmpty ? "" : before + " ") + said, Date()) : nil
         busy = false; base = ""; words = ""; done = []; ran = []; guess = ""; before = ""
         emit(.done)
     }
-    private func giveUp(_ why: String) { log?("gave up: \(why)"); if !base.isEmpty { earlier.append("\"\(base)\" -> not finished: \(why)") }; reset(); emit(.problem(why)) }
+    private func giveUp(_ why: String) { keep(); log?("gave up: \(why)"); if !base.isEmpty { earlier.append("\"\(base)\" -> not finished: \(why)") }; reset(); emit(.problem(why)) }
     private func fail(_ e: Error) {
         switch e {
         case BrainError.overBudget: giveUp("Today's $1 is used up. Instant commands still work")
@@ -369,7 +462,7 @@ struct Did: Equatable { var text: String; var ok = true; var image: Data? = nil;
     private func emit(_ e: Event) { onEvent?(e) }
 
     private func element(_ c: Command, _ s: Screen) -> Element? {
-        switch c { case .press(let n), .type(let n, _, _), .draw(let n, _): return s[n]; case .write: return nil; default: return nil }
+        switch c { case .press(let n), .type(let n, _, _), .draw(let n, _), .hover(let n), .double(let n), .right(let n): return s[n]; case .write: return nil; default: return nil }
     }
     /// The same action on a newer list has another number, so it is known by what it touches.
     private func key(_ c: Command, _ s: Screen?) -> String {
@@ -390,6 +483,13 @@ struct Did: Equatable { var text: String; var ok = true; var image: Data? = nil;
         case .write(let t): return "write \"\(t.prefix(60))\""
         case .keys(let k): return "press \(k)"
         case .scroll(let d, _): return "scroll \(d)"
+        case .hover(let n): return "point at \(nm(n))"
+        case .double(let n): return "double-click \(nm(n))"
+        case .right(let n): return "right-click \(nm(n))"
+        case .point(_, _, let t): return "click \(t.prefix(40))"
+        case .ring(_, _, let t): return "circle \(t.prefix(40))"
+        case .menu(let p): return "menu \(p.joined(separator: " > "))"
+        case .find(let t): return "find \"\(t.prefix(40))\""
         case .draw(let n, let t): return "show \(nm(n)) \(t.prefix(40))"
         default: return "\(c)"
         }

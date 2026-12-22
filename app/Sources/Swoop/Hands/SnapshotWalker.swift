@@ -60,10 +60,10 @@ public enum SnapshotWalker {
     static let sheetRoles: Set<String> = ["AXSheet", "AXPopover", "AXDrawer"]
     static let sheetSubroles: Set<String> = ["AXDialog", "AXSystemDialog"]
     /// How many elements a scan or a search looks at before giving up, and how many list rows it checks for a selection.
-    static let scanLimit = 2500
+    static let scanLimit = 4000
     /// A PDF in Preview or a SwiftUI app like Weather can hold thousands of nodes at a cross-process call each: return what
     /// was read after this long instead of timing out (Stream, 2026-10-21).
-    static let scanSeconds = 2.0
+    static let scanSeconds = 1.2
     static let rowScanLimit = 1000
     static let pathDepth = 4
 
@@ -101,6 +101,7 @@ public enum SnapshotWalker {
         var region = "content"
         var assigned = false
         var emitted = false
+        var clip: CGRect?                // the part of the screen this node can show in; nil when nobody knows
         var order = 0                    // position in a depth-first walk: the order a person reads the window in
         var rows = -1
         init(_ src: any AXNodeSource, parent: Scan?, depth: Int) { self.src = src; self.parent = parent; self.depth = depth }
@@ -108,6 +109,7 @@ public enum SnapshotWalker {
 
     private static func build(_ root: any AXNodeSource, listPreview: Int) -> Scan {
         let top = Scan(root, parent: nil, depth: 0)
+        top.clip = rect(root.frame)
         var seen = 1
         var queue: [Scan] = [top]
         var head = 0
@@ -124,8 +126,12 @@ public enum SnapshotWalker {
             } else {
                 chosen = all
             }
+            // what scrolls is cut off by its own box: anything wholly outside it can't be seen, so nothing under it is read either
+            let box = ["AXScrollArea", "AXWindow", "AXSheet"].contains(n.src.role) ? rect(n.src.frame).map { b in n.clip.map { $0.intersection(b) } ?? b } : n.clip
             for c in chosen where seen < scanLimit {
+                if let b = box, let r = rect(c.frame), !r.intersects(b) { if !c.focused { hiddenCount += 1; continue } }
                 let s = Scan(c, parent: n, depth: n.depth + 1)
+                s.clip = box
                 n.kids.append(s)
                 queue.append(s)
                 seen += 1
@@ -133,6 +139,10 @@ public enum SnapshotWalker {
         }
         return top
     }
+
+    /// nil when the frame says nothing (zero-size wrappers hold visible things on many pages).
+    private static func rect(_ f: [Double]) -> CGRect? { f.count == 4 && f[2] > 1 && f[3] > 1 ? CGRect(x: f[0], y: f[1], width: f[2], height: f[3]) : nil }
+    nonisolated(unsafe) static var hiddenCount = 0
 
     private static func mark(_ n: Scan, _ region: String) {
         var stack = [n]
@@ -261,7 +271,8 @@ public enum SnapshotWalker {
         var seen = 1
         var queue: [Scan] = [Scan(window, parent: nil, depth: 0)]
         var head = 0
-        while head < queue.count, out.count < limit {
+        let deadline = Date().addingTimeInterval(1.5)
+        while head < queue.count, out.count < limit, Date() < deadline {
             let n = queue[head]; head += 1
             if n.parent != nil, matches(n.src, q) {
                 out.append(SnapPick(node: node(n.src, ref: "\(refPrefix)\(start + out.count)", depth: n.depth, region: "content",

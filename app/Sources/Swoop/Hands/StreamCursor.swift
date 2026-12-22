@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Stream's own cursor: a see-through, click-through window over the screen with a teal pointer that glides along a
+/// Stream's own cursor: a see-through, click-through window over the screen with an arrow that glides along a
 /// CursorPath to the control Stream is about to use and pulses when it presses. It is only a picture. The real mouse and
 /// keyboard stay the user's, because presses go through Accessibility, not through the pointer.
 @MainActor @Observable
@@ -12,7 +12,7 @@ final class StreamCursorModel {
     var label = ""
     var thinking = false
     var moving = false
-    var heading = -40.0                  // degrees from straight up: along its path in flight, like an ordinary pointer at rest
+    var heading = 0.0                    // a slight lean into the way it is going, upright at rest
     var pressT = 1.0                     // 0 -> 1 over one press: drives the ring and the squish (1 = at rest)
 }
 
@@ -20,7 +20,7 @@ final class StreamCursorModel {
 public final class StreamCursor {
     public static let shared = StreamCursor()
     let model = StreamCursorModel()
-    /// Where the bird sits in the bar (Accessibility coordinates). It takes off from here.
+    /// Where the mark is in the bar (Accessibility coordinates). The pointer sets off from here.
     var perch: () -> CGPoint? = { nil }
     private var window: NSWindow?
     private var screen: CGRect = .zero   // Cocoa frame of the display the window covers
@@ -111,21 +111,19 @@ public final class StreamCursor {
                 let raw = min(1, Date().timeIntervalSince(start) / duration)
                 let t = raw * raw * (3 - 2 * raw)                      // ease in and out
                 guard let self else { return }
-                let was = self.model.position, now = path.point(at: t), dx = now.x - was.x, dy = now.y - was.y
+                let was = self.model.position, now = path.point(at: t), dx = now.x - was.x
                 self.model.position = now
-                // turn towards where it is going, and back to rest over the last part of the way
-                if hypot(dx, dy) > 0.6 { self.turn(to: raw > 0.8 ? Self.atRest : atan2(dy, dx) * 180 / .pi + 90, by: 0.16) }
+                self.turn(to: raw > 0.75 ? 0 : max(-9, min(9, dx * 0.7)), by: 0.12)
                 if raw >= 1 { break }
                 try? await Task.sleep(for: .milliseconds(8))
             }
-                        for _ in 0..<30 { guard !Task.isCancelled else { return }; self?.turn(to: Self.atRest, by: 0.2); try? await Task.sleep(for: .milliseconds(8)) }
+            for _ in 0..<30 { guard !Task.isCancelled else { return }; self?.turn(to: 0, by: 0.2); try? await Task.sleep(for: .milliseconds(8)) }
             self?.model.moving = false
         }
         fade(after: 2.5)
         return duration
     }
 
-    private static let atRest = -40.0
     private func turn(to: Double, by: Double) { model.heading += remainder(to - model.heading, 360) * by }
 
     /// Driven frame by frame like the glide: SwiftUI's own keyframe animations did not tick in this overlay window.
@@ -176,18 +174,17 @@ struct StreamCursorView: View {
             if model.visible {
                 ZStack(alignment: .topLeading) {
                     Pulse(t: model.pressT)
-                    // the tip of its beak is on the exact spot
                     let dip = model.pressT < 0.35 ? sin(model.pressT / 0.35 * .pi) : 0
                     ZStack {
-                        Swallow(fold: model.moving ? 0.75 : 0.25).stroke(Ink.white, style: .init(lineWidth: 3, lineJoin: .round))
-                        Swallow(fold: model.moving ? 0.75 : 0.25).fill(Ink.black)
+                        Pointer().stroke(Ink.white, style: .init(lineWidth: 2.6, lineJoin: .round))
+                        Pointer().fill(Ink.black)
                     }
-                    .frame(width: 30, height: 30).animation(.easeOut(duration: 0.18), value: model.moving)
-                    .scaleEffect(1 - dip * 0.14, anchor: Swallow.beak).rotationEffect(.degrees(model.heading), anchor: Swallow.beak)
-                    .offset(x: -30 * Swallow.beak.x, y: -30 * Swallow.beak.y).shadow(color: .black.opacity(0.22), radius: 3, y: 2)
+                    .frame(width: 22, height: 22).offset(x: -1.8, y: -1.8)          // the tip is on the exact spot
+                    .scaleEffect(1 - dip * 0.12, anchor: .topLeading).rotationEffect(.degrees(model.heading), anchor: .topLeading)
+                    .shadow(color: .black.opacity(0.18), radius: 1.5, y: 1)
                     if !model.label.isEmpty || model.thinking {
                         Tag(text: model.thinking ? "Thinking" : model.label, pulsing: model.thinking)
-                            .offset(x: 20, y: 26)
+                            .offset(x: 18, y: 22)
                     }
                 }
                 .offset(x: model.position.x, y: model.position.y)
@@ -205,12 +202,12 @@ private struct Pulse: View {
     var body: some View {
         let e = 1 - pow(1 - t, 3)
         Circle()
-            .stroke(Ink.accent, lineWidth: 1.6 - 0.8 * e)
-            .background(Circle().fill(Ink.accent.opacity(0.12 * (1 - e))))
-            .frame(width: 44, height: 44)
+            .stroke(Ink.accent, lineWidth: 1.5 - 0.9 * e)
+            .background(Circle().fill(Ink.accent.opacity(0.16 * (1 - e))))
+            .frame(width: 34, height: 34)
             .scaleEffect(0.1 + 0.9 * e)
             .opacity(t >= 1 ? 0 : 1 - e)
-            .offset(x: -22, y: -22)
+            .offset(x: -17, y: -17)
     }
 }
 

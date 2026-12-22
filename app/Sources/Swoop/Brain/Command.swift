@@ -5,6 +5,8 @@ enum Command: Equatable {
     case open(String), quit(String), url(String), closeTabs(String)
     case press(Int), type(Int, String, enter: Bool), write(String), keys(String)
     case scroll(String, Int), draw(Int, String), say(String), ask(String), look
+    case hover(Int), double(Int), right(Int), point(Int, Int, String), ring(Int, Int, String), menu([String]), find(String), read
+    case plan(String), note(String), task, ignore
     case done, more, wait
 
     static func parse(_ raw: String) -> Command? {
@@ -38,11 +40,39 @@ enum Command: Equatable {
         case "say": return rest.isEmpty ? nil : .say(unquote(rest))
         case "ask": return rest.isEmpty ? nil : .ask(unquote(rest))
         case "look": return .look
+        case "hover": return numbered().map { .hover($0.0) }
+        case "double": return numbered().map { .double($0.0) }
+        case "right": return numbered().map { .right($0.0) }
+        case "point", "ring":
+            let p = rest.split(separator: " ", maxSplits: 2).map(String.init)
+            guard p.count == 3, let x = Int(p[0]), let y = Int(p[1]), (0...1000).contains(x), (0...1000).contains(y) else { return nil }
+            return word == "ring" ? .ring(x, y, unquote(p[2])) : .point(x, y, unquote(p[2]))
+        case "menu": let p = rest.components(separatedBy: ">").map { unquote($0.trimmingCharacters(in: .whitespaces)) }.filter { !$0.isEmpty }; return p.count < 2 ? nil : .menu(p)
+        case "find": let t = unquote(rest); return t.count < 2 ? nil : .find(t)
+        case "read": return .read
+        case "plan": return rest.isEmpty ? nil : .plan(rest)
+        case "note": return rest.isEmpty ? nil : .note(unquote(rest))
+        case "task": return .task
+        case "ignore": return .ignore
         case "done": return .done
         case "more": return .more
         case "wait": return .wait
         default: return nil
         }
+    }
+
+    /// One line, which can hold two commands: the server sometimes loses the line break, and "look", "more" arrives as "lookmore".
+    static func parseAll(_ raw: String) -> [Command] {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let word = t.split(separator: " ").first.map { $0.lowercased() } ?? ""
+        for end in ["more", "done", "task", "wait", "ignore"] where t.count > end.count && t.lowercased().hasSuffix(end) {
+            let head = String(t.dropLast(end.count))
+            guard let c = parse(end), let last = head.last, last != " " else { continue }
+            if ["look", "read"].contains(head.lowercased()) { return [parse(head)!, c] }
+            // "press 27more", "scroll down 3more", "</enter>more"; words that merely end that way ("say one more", "type 3 undone") are left alone
+            if last.isNumber && ["press", "double", "right", "hover", "scroll"].contains(word) || head.lowercased().hasSuffix("<enter>"), let h = parse(head) { return [h, c] }
+        }
+        return parse(raw).map { [$0] } ?? []
     }
 
     private static func takeEnter(_ s: String) -> (String, Bool) {
@@ -54,12 +84,12 @@ enum Command: Equatable {
     }
 
     func pointing(at n: Int) -> Command {
-        switch self { case .press: .press(n); case .type(_, let t, let e): .type(n, t, enter: e); case .draw(_, let t): .draw(n, t); default: self }
+        switch self { case .press: .press(n); case .type(_, let t, let e): .type(n, t, enter: e); case .draw(_, let t): .draw(n, t); case .hover: .hover(n); case .double: .double(n); case .right: .right(n); default: self }
     }
 
     /// Points at a control by its number, which only means something on the list it came from.
-    var numbered: Bool { switch self { case .press, .type, .draw: true; default: false } }
+    var numbered: Bool { switch self { case .press, .type, .draw, .hover, .double, .right: true; default: false } }
 
     /// Ends an answer.
-    var ends: Bool { self == .done || self == .more || self == .wait }
+    var ends: Bool { self == .done || self == .more || self == .wait || self == .ignore || self == .task }
 }

@@ -15,11 +15,11 @@ cat > $A/Contents/Info.plist <<P
 <key>CFBundleName</key><string>Swoop</string>
 <key>CFBundleExecutable</key><string>Swoop</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.3</string>
+<key>CFBundleShortVersionString</key><string>0.4</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>LSUIElement</key><true/>
-<key>NSMicrophoneUsageDescription</key><string>Swoop turns your voice into text on this Mac. No sound is saved or sent.</string>
+<key>NSMicrophoneUsageDescription</key><string>Swoop turns your voice into text on this Mac. No sound is saved or sent. Only the words of what you ask go to the AI.</string>
 <key>NSAppleEventsUsageDescription</key><string>Swoop plays and pauses Spotify, and closes browser tabs when you ask.</string>
 </dict></plist>
 P

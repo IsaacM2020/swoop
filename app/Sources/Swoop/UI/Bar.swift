@@ -11,9 +11,10 @@ import SwiftUI
     var typed = ""
     var spent = 0.0
     var mic = false
+    var always = false                   // the mic stays on and waits for its name
     var loud = 0.0                       // his voice, 0 to 1, smoothed
     var steps: [String] = []             // what it did for this request
-    var small = false                    // resting: only the bird
+    var small = false                    // resting: only the mark
     var side = HorizontalAlignment.center    // both: see Spot
     var low = false
     var hop = 0                          // goes up by one when a request is finished
@@ -33,7 +34,6 @@ struct BarView: View {
     static let wide = 400.0, rest = 60.0, row = 42.0, restRow = 30.0
     @Bindable var m: BarModel
     var still = false                               // for pictures: a text field cannot be drawn into one
-    var away = StreamCursor.shared.model            // the swallow is out on the screen while this shows it
     @State private var over = false
     @Environment(\.colorScheme) private var scheme
     private var ink: Color { scheme == .dark ? Ink.white : Ink.black }
@@ -56,11 +56,10 @@ struct BarView: View {
     }
 
     private func mark(_ size: Double) -> some View {
-        let out = away.visible && away.opacity > 0.05
-        return Swallow(fold: m.phase == .acting ? 0.7 : 0).fill(ink).frame(width: size, height: size).rotationEffect(.degrees(45))
-            .opacity(out ? 0 : m.phase == .loading ? 0.35 : 1)
+        return Logo().fill(ink).frame(width: size, height: size)
+            .opacity(m.phase == .loading ? 0.35 : 1)
             .phaseAnimator([1.0, 1.18, 1], trigger: m.hop) { v, k in v.scaleEffect(k) } animation: { _ in .spring(duration: 0.2, bounce: 0.2) }
-            .animation(.easeOut(duration: 0.2), value: m.phase).animation(.easeOut(duration: 0.12), value: out)
+            .animation(.easeOut(duration: 0.2), value: m.phase)
     }
     /// On: a small dot in the one colour. Off: the same dot, empty.
     private var dot: some View {
@@ -76,7 +75,7 @@ struct BarView: View {
         HStack(spacing: 11) {
             mark(19)
             if still { Text(m.words.isEmpty ? "Ask, or press ⌃⌥S to talk" : m.words).font(.system(size: 14)).foregroundStyle(ink.opacity(m.words.isEmpty ? 0.4 : 1)).frame(maxWidth: .infinity, alignment: .leading) }
-            else { TextField("", text: $m.typed, prompt: Text(m.words.isEmpty ? (m.mic ? "Listening" : "Ask, or press ⌃⌥S to talk") : m.words).foregroundStyle(ink.opacity(m.words.isEmpty ? 0.4 : 1)))
+            else { TextField("", text: $m.typed, prompt: Text(m.words.isEmpty ? (m.mic ? (m.always ? "Say \"Swoop\" and ask" : "Listening") : "Ask, or press ⌃⌥S to talk") : m.words).foregroundStyle(ink.opacity(m.words.isEmpty ? 0.4 : 1)))
                 .textFieldStyle(.plain).font(.system(size: 14)).foregroundStyle(ink)
                 .onSubmit { let t = m.typed; m.typed = ""; if !t.isEmpty { m.send(t) } } }
             if m.phase == .acting { quietButton("Stop", m.stop) }
@@ -178,7 +177,7 @@ final class BarPanel: NSPanel {
     }
     func home() { store.removeObject(forKey: "spot"); restore() }
 
-    /// The middle of the mark, y down: where the swallow takes off from.
+    /// The middle of the mark, y down: where the pointer sets off from.
     var mark: CGPoint {
         let w = m.small ? BarView.rest : BarView.wide, h = m.small ? BarView.restRow : BarView.row, free = BarView.wide - w
         let x = spot.left + (spot.side == .leading ? 0 : spot.side == .trailing ? free : free / 2) + 23
